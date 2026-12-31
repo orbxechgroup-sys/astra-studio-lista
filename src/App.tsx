@@ -6,6 +6,7 @@ import {
   HelpCircle,
   Magnet,
   Mic,
+  Music2,
   Pause,
   Play,
   Redo2,
@@ -24,6 +25,7 @@ import type {
   AudioClip,
   AutoTuneSettings,
   ChannelStripSettings,
+  MelodyneClipData,
   PitchTelemetry,
   ScaleId,
   SleeveColorId,
@@ -68,13 +70,14 @@ import {
 import { ProjectsLibraryView } from './components/ProjectsLibraryView';
 import { TimelineView } from './components/TimelineView';
 import { ClipInspectorCard } from './components/ClipInspectorCard';
+import { MelodyneView } from './components/MelodyneView';
 import { AutoTuneWheelView } from './components/AutoTuneWheelView';
 import { MixFxView } from './components/MixFxView';
 import { ExportModal } from './components/ExportModal';
 import { SettingsView } from './components/SettingsView';
 
 type AppRoute = 'library' | 'studio' | 'settings';
-type StudioTab = 'tracks' | 'autotune' | 'mix';
+type StudioTab = 'tracks' | 'melodyne' | 'autotune' | 'mix';
 
 export function App() {
   const [hydrated, setHydrated] = useState(false);
@@ -105,7 +108,11 @@ export function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [countInRemaining, setCountInRemaining] = useState(0);
-  const [playheadSec, setPlayheadSec] = useState(0);
+  const playheadSecRef = useRef(0);
+  const playheadListenersRef = useRef<Set<(sec: number) => void>>(new Set());
+  const timeCounterRef = useRef<HTMLSpanElement | null>(null);
+  const barsCounterRef = useRef<HTMLSpanElement | null>(null);
+  const trackMeterElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const [meters, setMeters] = useState<Record<string, TrackMeterLevel>>({});
   const [compReductions, setCompReductions] = useState<Record<string, number>>({});
   const [masterMeter, setMasterMeter] = useState<TrackMeterLevel>({
@@ -136,6 +143,49 @@ export function App() {
     () => projects.find((p) => p.id === activeProjectId) ?? null,
     [projects, activeProjectId]
   );
+
+  // Keep latest refs so RAF loop never restarts on every slider/clip edit!
+  const activeProjectRef = useRef<StudioProject | null>(activeProject);
+  const routeRef = useRef<AppRoute>(route);
+  const studioTabRef = useRef<StudioTab>(studioTab);
+  useEffect(() => {
+    activeProjectRef.current = activeProject;
+  }, [activeProject]);
+  useEffect(() => {
+    routeRef.current = route;
+  }, [route]);
+  useEffect(() => {
+    studioTabRef.current = studioTab;
+  }, [studioTab]);
+
+  const setPlayheadSec = useCallback((sec: number) => {
+    playheadSecRef.current = sec;
+    if (timeCounterRef.current) {
+      timeCounterRef.current.textContent = formatTimeMs(sec);
+    }
+    const proj = activeProjectRef.current;
+    if (barsCounterRef.current && proj) {
+      barsCounterRef.current.textContent = formatBarsBeats(
+        sec,
+        proj.bpm,
+        proj.timeSignatureNumerator
+      );
+    }
+    playheadListenersRef.current.forEach((cb) => cb(sec));
+  }, []);
+
+  const subscribePlayhead = useCallback((cb: (sec: number) => void) => {
+    playheadListenersRef.current.add(cb);
+    cb(playheadSecRef.current);
+    return () => {
+      playheadListenersRef.current.delete(cb);
+    };
+  }, []);
+
+  const registerTrackMeterEl = useCallback((trackId: string, el: HTMLDivElement | null) => {
+    if (el) trackMeterElsRef.current.set(trackId, el);
+    else trackMeterElsRef.current.delete(trackId);
+  }, []);
 
   // Hydrate projects, folders, and settings from IndexedDB
   useEffect(() => {
@@ -265,7 +315,7 @@ export function App() {
     };
   }, [activeProject, settings.autoSaveEnabled]);
 
-  // Real-time 60fps animation loop for playhead & meters
+  // Real-time 60fps animation loop for playhead & meters (ZERO root React re-renders during playback!)
   useEffect(() => {
     let raf = 0;
     let lastMeterUpdate = 0;
@@ -273,23 +323,39 @@ export function App() {
       if (studioAudio.isPlaying() || studioAudio.isRecording()) {
         setPlayheadSec(studioAudio.getCurrentTime());
       }
-      if (route === 'studio' && activeProject && now - lastMeterUpdate > 50) {
+      if (routeRef.current === 'studio' && activeProjectRef.current && now - lastMeterUpdate > 55) {
         lastMeterUpdate = now;
-        const nextMeters: Record<string, TrackMeterLevel> = {};
-        const nextGr: Record<string, number> = {};
-        for (const t of activeProject.tracks) {
-          nextMeters[t.id] = studioAudio.getTrackMeter(t.id);
-          nextGr[t.id] = studioAudio.getCompressorReduction(t.id);
+        const proj = activeProjectRef.current;
+        const tab = studioTabRef.current;
+
+        if (tab === 'tracks') {
+          // Imperative DOM width update — ZERO React re-renders!
+          for (const t of proj.tracks) {
+            const el = trackMeterElsRef.current.get(t.id);
+            if (el) {
+              const m = studioAudio.getTrackMeter(t.id);
+              const pct = m.peak > 0.0005 ? Math.min(100, Math.round(Math.pow(m.peak, 0.55) * 100)) : 0;
+              el.style.width = `${pct}%`;
+            }
+          }
+        } else if (tab === 'mix') {
+          // Only trigger React meter updates on the Mix Console when audio is active
+          const nextMeters: Record<string, TrackMeterLevel> = {};
+          const nextGr: Record<string, number> = {};
+          for (const t of proj.tracks) {
+            nextMeters[t.id] = studioAudio.getTrackMeter(t.id);
+            nextGr[t.id] = studioAudio.getCompressorReduction(t.id);
+          }
+          setMeters(nextMeters);
+          setCompReductions(nextGr);
+          setMasterMeter(studioAudio.getMasterMeter());
         }
-        setMeters(nextMeters);
-        setCompReductions(nextGr);
-        setMasterMeter(studioAudio.getMasterMeter());
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [route, activeProject]);
+  }, [setPlayheadSec]);
 
   // Helper to mutate active project with optional Undo history snapshot
   const mutateProject = useCallback(
@@ -705,12 +771,39 @@ export function App() {
     [activeProject, mutateProject, showToast]
   );
 
+  const handleUpdateClipMelodyne = useCallback(
+    (clipId: string, melodyne: MelodyneClipData) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          tracks: p.tracks.map((t) => ({
+            ...t,
+            clips: t.clips.map((c) => (c.id === clipId ? { ...c, melodyne } : c)),
+          })),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleOpenMelodyneForClip = useCallback(
+    (clipId: string) => {
+      if (!activeProject) return;
+      const track = activeProject.tracks.find((t) => t.clips.some((c) => c.id === clipId));
+      if (track) setSelectedTrackId(track.id);
+      setSelectedClipId(clipId);
+      setStudioTab('melodyne');
+    },
+    [activeProject]
+  );
+
   const handleSplitClipAtPlayhead = useCallback(() => {
     if (!activeProject || !selectedClipId) {
       showToast('Select a clip first to split', true);
       return;
     }
-    const splitTime = studioAudio.isPlaying() ? studioAudio.getCurrentTime() : playheadSec;
+    const splitTime = studioAudio.isPlaying() ? studioAudio.getCurrentTime() : playheadSecRef.current;
     for (const t of activeProject.tracks) {
       const c = t.clips.find((x) => x.id === selectedClipId);
       if (!c) continue;
@@ -729,6 +822,7 @@ export function App() {
         offset: c.offset + leftDur,
         duration: rightDur,
         fadeIn: 0.01,
+        melodyne: undefined,
         createdAt: Date.now(),
       };
       mutateProject((p) => ({
@@ -743,7 +837,7 @@ export function App() {
       showToast('Split clip at playhead');
       return;
     }
-  }, [activeProject, selectedClipId, playheadSec, mutateProject, showToast]);
+  }, [activeProject, selectedClipId, mutateProject, showToast]);
 
   // -------- Audio File Import & Demo Beat --------
   const importAudioFileToTrack = useCallback(
@@ -885,10 +979,10 @@ export function App() {
       setIsPlaying(false);
       setPlayheadSec(pos);
     } else {
-      await studioAudio.play(activeProject, playheadSec);
+      await studioAudio.play(activeProject, playheadSecRef.current);
       setIsPlaying(true);
     }
-  }, [activeProject, isPlaying, isRecording, playheadSec, settings, mutateProject, showToast]);
+  }, [activeProject, isPlaying, isRecording, settings, mutateProject, showToast, setPlayheadSec]);
 
   const handleStop = useCallback(async () => {
     isCountingInRef.current = false;
@@ -914,7 +1008,7 @@ export function App() {
     const pos = studioAudio.stop();
     setIsPlaying(false);
     setPlayheadSec(pos);
-  }, [isRecording, settings, mutateProject, showToast]);
+  }, [isRecording, settings, mutateProject, showToast, setPlayheadSec]);
 
   const handleRecordToggle = useCallback(async () => {
     if (!activeProject) return;
@@ -959,7 +1053,7 @@ export function App() {
         if (!proceed) return;
       }
 
-      const startPos = isPlaying ? studioAudio.getCurrentTime() : playheadSec;
+      const startPos = isPlaying ? studioAudio.getCurrentTime() : playheadSecRef.current;
       await studioAudio.startRecording(activeProject, armedTrack.id, startPos, settings);
       setIsRecording(true);
       setIsPlaying(true);
@@ -974,12 +1068,12 @@ export function App() {
         true
       );
     }
-  }, [activeProject, isRecording, isPlaying, playheadSec, selectedTrackId, settings, handleStop, handleUpdateTrack, showToast]);
+  }, [activeProject, isRecording, isPlaying, selectedTrackId, settings, handleStop, handleUpdateTrack, showToast]);
 
   const handleReturnToStart = useCallback(() => {
     studioAudio.seekTo(0);
     setPlayheadSec(0);
-  }, []);
+  }, [setPlayheadSec]);
 
   const handleTapTempo = useCallback(() => {
     const now = performance.now();
@@ -1082,8 +1176,10 @@ export function App() {
       } else if (e.key === '1') {
         setStudioTab('tracks');
       } else if (e.key === '2') {
-        setStudioTab('autotune');
+        setStudioTab('melodyne');
       } else if (e.key === '3') {
+        setStudioTab('autotune');
+      } else if (e.key === '4') {
         setStudioTab('mix');
       } else if (e.key === 's' || e.key === 'S') {
         if (!e.metaKey && !e.ctrlKey) handleSplitClipAtPlayhead();
@@ -1130,8 +1226,8 @@ export function App() {
   // Export JSON backup of all metadata & settings
   const handleExportMetadataBackup = () => {
     const payload = {
-      app: 'SynQ',
-      version: 1,
+      app: 'Sonex',
+      version: 2,
       exportedAt: new Date().toISOString(),
       settings,
       folders,
@@ -1141,10 +1237,10 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `synq-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `sonex-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
-    showToast('Downloaded SynQ JSON backup');
+    showToast('Downloaded Sonex JSON backup');
   };
 
   // Import JSON backup metadata (merges folders/projects and restores settings)
@@ -1158,7 +1254,7 @@ export function App() {
           projects?: StudioProject[];
         };
         if (!parsed || (!Array.isArray(parsed.projects) && !Array.isArray(parsed.folders) && !parsed.settings)) {
-          showToast('Invalid SynQ backup JSON file', true);
+          showToast('Invalid Sonex backup JSON file', true);
           return;
         }
         if (parsed.settings) {
@@ -1184,7 +1280,7 @@ export function App() {
             return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
           });
         }
-        showToast('Backup metadata imported into SynQ');
+        showToast('Backup metadata imported into Sonex');
       } catch {
         showToast('Failed to read backup JSON file', true);
       }
@@ -1204,7 +1300,7 @@ export function App() {
     setProjects([starter]);
     setActiveProjectId(null);
     setRoute('library');
-    showToast('SynQ data cleared');
+    showToast('Sonex data cleared');
   };
 
   // Selected track & clip lookup
@@ -1234,7 +1330,7 @@ export function App() {
     return (
       <div className="app-frame" style={{ alignItems: 'center', justifyContent: 'center' }}>
         <div className="brand-disc" style={{ marginBottom: 12 }} />
-        <strong style={{ fontSize: 15 }}>Loading SynQ…</strong>
+        <strong style={{ fontSize: 15 }}>Loading Sonex…</strong>
       </div>
     );
   }
@@ -1242,6 +1338,7 @@ export function App() {
   return (
     <div
       className={`app-frame ${dragOver ? 'drag-over' : ''}`}
+      onPointerDown={() => studioAudio.unlockAudio()}
       onDragOver={(e) => {
         if (route === 'studio') {
           e.preventDefault();
@@ -1349,14 +1446,15 @@ export function App() {
             <div className="studio-topbar-right">
               <button
                 className="btn-coral"
-                style={{ height: 34, padding: '0 14px', fontSize: 12 }}
+                style={{ height: 34, padding: '0 12px', fontSize: 12 }}
                 onClick={() => setShowExportModal(true)}
+                title="Export Lossless Stems"
               >
                 <Download size={14} />
-                Export Stems
+                <span className="hide-xs">Export Stems</span>
               </button>
               <button
-                className="circle-icon-btn sm"
+                className="circle-icon-btn sm hide-xs-flex"
                 onClick={() => setShowShortcuts(true)}
                 title="Keyboard Shortcuts"
                 aria-label="Keyboard Shortcuts"
@@ -1378,38 +1476,45 @@ export function App() {
           <main className="studio-body">
             {/* Sub-View Pill Switcher */}
             <div className="studio-subnav-row">
-              <div className="seg-switch">
+              <div className="seg-switch studio-tabs-switch">
                 <button
                   className={`seg-switch-btn ${studioTab === 'tracks' ? 'active' : ''}`}
                   onClick={() => setStudioTab('tracks')}
                 >
                   <Disc3 size={14} />
-                  Tracks
+                  <span>Tracks</span>
+                </button>
+                <button
+                  className={`seg-switch-btn ${studioTab === 'melodyne' ? 'active' : ''}`}
+                  onClick={() => setStudioTab('melodyne')}
+                >
+                  <Music2 size={14} />
+                  <span>Melodyne</span>
                 </button>
                 <button
                   className={`seg-switch-btn ${studioTab === 'autotune' ? 'active' : ''}`}
                   onClick={() => setStudioTab('autotune')}
                 >
                   <Sparkles size={14} />
-                  Auto-Tune
+                  <span className="hide-xs">Auto-</span><span>Tune</span>
                 </button>
                 <button
                   className={`seg-switch-btn ${studioTab === 'mix' ? 'active' : ''}`}
                   onClick={() => setStudioTab('mix')}
                 >
                   <SlidersHorizontal size={14} />
-                  Mix & FX
+                  <span>Mix</span>
                 </button>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div className="studio-subnav-right">
                 <button
                   className={`btn-pill ${activeProject.snapEnabled ? 'active' : ''}`}
                   style={{ height: 30, fontSize: 11.5 }}
                   onClick={() => mutateProject((p) => ({ ...p, snapEnabled: !p.snapEnabled }), false)}
                 >
                   <Magnet size={12} />
-                  Snap
+                  <span className="hide-xs">Snap</span>
                 </button>
                 <button
                   className={`btn-pill ${activeProject.metronomeEnabled ? 'active' : ''}`}
@@ -1419,7 +1524,7 @@ export function App() {
                   }
                 >
                   <Volume2 size={12} />
-                  Click
+                  <span className="hide-xs">Click</span>
                 </button>
               </div>
             </div>
@@ -1431,10 +1536,10 @@ export function App() {
                   buffers={buffersMap}
                   selectedTrackId={selectedTrackId}
                   selectedClipId={selectedClipId}
-                  playheadSec={playheadSec}
                   pixelsPerSecond={pixelsPerSecond}
-                  meters={meters}
                   liveRecording={liveRecording}
+                  subscribePlayhead={subscribePlayhead}
+                  registerTrackMeterEl={registerTrackMeterEl}
                   onZoomChange={setPixelsPerSecond}
                   onSeek={(sec) => {
                     studioAudio.seekTo(sec);
@@ -1455,6 +1560,7 @@ export function App() {
                     setSelectedTrackId(tid);
                     setStudioTab('autotune');
                   }}
+                  onOpenMelodyneForClip={handleOpenMelodyneForClip}
                   onImportAudioToTrack={triggerChooseFile}
                   onLoadDemoBeat={handleLoadDemoBeat}
                 />
@@ -1470,12 +1576,35 @@ export function App() {
                   onDeleteClip={handleDeleteClip}
                   onDuplicateClip={handleDuplicateClip}
                   onSplitClip={handleSplitClipAtPlayhead}
+                  onOpenMelodyne={handleOpenMelodyneForClip}
                   onTriggerRecord={handleRecordToggle}
                   onTriggerChooseFile={triggerChooseFile}
                   onTriggerPlayPause={handlePlayPause}
                   onLoadDemoBeat={handleLoadDemoBeat}
                 />
               </div>
+            )}
+
+            {studioTab === 'melodyne' && (
+              <MelodyneView
+                track={selectedTrack}
+                vocalTracks={vocalTracks}
+                selectedClip={selectedClip}
+                buffers={buffersMap}
+                isPlaying={isPlaying}
+                bpm={activeProject.bpm}
+                onSelectTrack={setSelectedTrackId}
+                onSelectClip={setSelectedClipId}
+                onUpdateClipMelodyne={handleUpdateClipMelodyne}
+                onUpdateAutoTuneEnabled={(tid, enabled) => handleUpdateAutoTune(tid, { enabled })}
+                onPlayPause={handlePlayPause}
+                onSeek={(sec) => {
+                  studioAudio.seekTo(sec);
+                  setPlayheadSec(sec);
+                }}
+                subscribePlayhead={subscribePlayhead}
+                onToast={showToast}
+              />
             )}
 
             {studioTab === 'autotune' && (
@@ -1510,11 +1639,11 @@ export function App() {
             )}
           </main>
 
-          {/* Bottom Docked Tactile Transport Bar (Image 2 bottom!) */}
+          {/* Bottom Docked Tactile Transport Bar */}
           <footer className="transport-footer">
             <div className="tf-left">
               <button
-                className="circle-icon-btn sm"
+                className="circle-icon-btn sm hide-xs-flex"
                 onClick={handleUndo}
                 disabled={past.length === 0}
                 title="Undo (Ctrl+Z)"
@@ -1522,7 +1651,7 @@ export function App() {
                 <Undo2 size={15} />
               </button>
               <button
-                className="circle-icon-btn sm"
+                className="circle-icon-btn sm hide-xs-flex"
                 onClick={handleRedo}
                 disabled={future.length === 0}
                 title="Redo (Ctrl+Shift+Z)"
@@ -1539,10 +1668,12 @@ export function App() {
             </div>
 
             <div className="tf-center">
-              <span className="tf-counter-main">{formatTimeMs(playheadSec)}</span>
-              <span className="tf-counter-bars">
+              <span ref={timeCounterRef} className="tf-counter-main">
+                {formatTimeMs(playheadSecRef.current)}
+              </span>
+              <span ref={barsCounterRef} className="tf-counter-bars">
                 {formatBarsBeats(
-                  playheadSec,
+                  playheadSecRef.current,
                   activeProject.bpm,
                   activeProject.timeSignatureNumerator
                 )}
@@ -1564,7 +1695,7 @@ export function App() {
 
             <div className="tf-right">
               <button
-                className="circle-icon-btn sm"
+                className="circle-icon-btn sm hide-xs-flex"
                 onClick={handleStop}
                 title="Stop"
               >
@@ -1742,7 +1873,7 @@ export function App() {
                 ['C', 'Toggle Metronome Click'],
                 ['M', 'Mute / Unmute Selected Track'],
                 ['S', 'Split Selected Clip at Playhead'],
-                ['1 / 2 / 3', 'Switch Tracks / Auto-Tune / Mix & FX'],
+                ['1 / 2 / 3 / 4', 'Tracks / Melodyne / Auto-Tune / Mix & FX'],
                 ['Ctrl / Cmd + Z', 'Undo'],
                 ['Ctrl / Cmd + Shift + Z', 'Redo'],
                 ['Delete / Backspace', 'Delete Selected Clip'],

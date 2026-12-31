@@ -20,6 +20,13 @@ import {
 } from '../src/audio/wavEncoder.ts';
 import { detectMusicalKey } from '../src/audio/keyDetector.ts';
 import { processBufferWithAutotune } from '../src/audio/offlineAutotune.ts';
+import {
+  analyzeBufferForMelodyne,
+  applyMelodyneMacro,
+  renderMelodyneBuffer,
+  splitMelodyneNote,
+} from '../src/audio/melodyneEngine.ts';
+import { getBufferPeaks } from '../src/audio/peakCache.ts';
 
 class MockAudioBuffer {
   public readonly sampleRate: number;
@@ -173,4 +180,61 @@ test('offlineAutotune corrects flat vocal sine toward A4 (440 Hz)', () => {
   }
   const measuredHz = crossings / ((end - start) / sr);
   assert.ok(measuredHz > 433 && measuredHz < 447, `Expected ~440 Hz, got ${measuredHz.toFixed(1)} Hz`);
+});
+
+test('melodyneEngine detects notes, splits, applies macro, and shifts pitch accurately', () => {
+  const sr = 48000;
+  const len = Math.floor(sr * 0.8);
+  const buf = makeBuffer(1, len, sr);
+  const ch = buf.getChannelData(0);
+  // Steady slightly flat A4 (430 Hz, MIDI ~68.6)
+  for (let i = 0; i < len; i++) {
+    ch[i] = 0.5 * Math.sin((2 * Math.PI * 430 * i) / sr);
+  }
+
+  const notes = analyzeBufferForMelodyne(buf);
+  assert.ok(notes.length >= 1, 'Expected at least 1 detected Melodyne note');
+  const note = notes[0];
+  assert.ok(Math.abs(note.originalMidi - hzToMidi(430)) < 0.25);
+
+  // Split note cleanly into 2 editable pieces
+  const splitRes = splitMelodyneNote(note, note.startTime + note.duration * 0.5);
+  assert.ok(splitRes !== null);
+  assert.ok(splitRes![0].duration > 0.1 && splitRes![1].duration > 0.1);
+
+  // Apply 100% macro snap in A minor -> shifts targetMidi to exact A4 (69)
+  const snapped = applyMelodyneMacro(notes, buildScaleMask(9, 'minor'), 100, 80, 100);
+  assert.equal(Math.round(snapped[0].targetMidi), 69);
+
+  // Shift up +2 semitones to B4 (~493.88 Hz) via TD-PSOLA resynthesis
+  const shiftedNotes = notes.map((n) => ({ ...n, targetMidi: 71 }));
+  const rendered = renderMelodyneBuffer(buf, {
+    enabled: true,
+    formantShift: 0,
+    correctAmount: 100,
+    notes: shiftedNotes,
+    revision: 1,
+  });
+
+  const data = rendered.getChannelData(0);
+  const start = Math.floor(sr * 0.25);
+  const end = Math.floor(sr * 0.55);
+  let crossings = 0;
+  for (let i = start + 1; i < end; i++) {
+    if (data[i - 1] <= 0 && data[i] > 0) crossings++;
+  }
+  const measuredHz = crossings / ((end - start) / sr);
+  assert.ok(measuredHz > 480 && measuredHz < 510, `Expected ~494 Hz (B4), got ${measuredHz.toFixed(1)} Hz`);
+});
+
+test('peakCache returns memoized mipmap envelopes for instant waveform drawing', () => {
+  const sr = 48000;
+  const buf = makeBuffer(2, 2048, sr);
+  buf.getChannelData(0)[100] = 0.8;
+  buf.getChannelData(1)[100] = 0.4;
+
+  const first = getBufferPeaks(buf);
+  const second = getBufferPeaks(buf);
+  assert.equal(first, second, 'Expected cached reference equality');
+  assert.ok(Math.abs(first.peaks[0] - 0.6) < 0.01);
 });

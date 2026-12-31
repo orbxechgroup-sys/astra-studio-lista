@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import type { AudioClip } from '../types/studio';
+import { getBufferPeaks } from '../audio/peakCache';
 
 interface WaveformClipProps {
   clip: AudioClip;
@@ -7,10 +8,11 @@ interface WaveformClipProps {
   color: string;
   pixelsPerSecond: number;
   selected: boolean;
-  onMouseDownMove: (e: React.MouseEvent, clip: AudioClip) => void;
-  onMouseDownTrimLeft: (e: React.MouseEvent, clip: AudioClip) => void;
-  onMouseDownTrimRight: (e: React.MouseEvent, clip: AudioClip) => void;
+  onPointerDownMove: (e: React.PointerEvent, clip: AudioClip) => void;
+  onPointerDownTrimLeft: (e: React.PointerEvent, clip: AudioClip) => void;
+  onPointerDownTrimRight: (e: React.PointerEvent, clip: AudioClip) => void;
   onSelect: (clipId: string) => void;
+  onDoubleClickOpenMelodyne?: (clipId: string) => void;
 }
 
 export const WaveformClip: React.FC<WaveformClipProps> = React.memo(
@@ -20,14 +22,16 @@ export const WaveformClip: React.FC<WaveformClipProps> = React.memo(
     color,
     pixelsPerSecond,
     selected,
-    onMouseDownMove,
-    onMouseDownTrimLeft,
-    onMouseDownTrimRight,
+    onPointerDownMove,
+    onPointerDownTrimLeft,
+    onPointerDownTrimRight,
     onSelect,
+    onDoubleClickOpenMelodyne,
   }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const widthPx = Math.max(18, clip.duration * pixelsPerSecond);
     const leftPx = clip.startTime * pixelsPerSecond;
+    const hasMelodyne = Boolean(clip.melodyne?.enabled && clip.melodyne.notes.length > 0);
 
     useEffect(() => {
       const canvas = canvasRef.current;
@@ -35,8 +39,12 @@ export const WaveformClip: React.FC<WaveformClipProps> = React.memo(
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const drawW = Math.min(4096, Math.max(1, Math.round(widthPx)));
       const drawH = 44;
-      canvas.width = Math.round(drawW * dpr);
-      canvas.height = Math.round(drawH * dpr);
+      const targetW = Math.round(drawW * dpr);
+      const targetH = Math.round(drawH * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
@@ -51,28 +59,24 @@ export const WaveformClip: React.FC<WaveformClipProps> = React.memo(
 
       if (!buffer) return;
 
-      const ch0 = buffer.getChannelData(0);
-      const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
-      const sr = buffer.sampleRate;
-      const startSample = Math.floor(clip.offset * sr);
-      const totalSamples = Math.floor(clip.duration * sr);
-      const samplesPerPx = Math.max(1, totalSamples / drawW);
+      // Ultra-fast cached peak mipmap lookup: O(pixels) instead of O(samples)
+      const { peaks, blockSize, sampleRate } = getBufferPeaks(buffer);
+      const startBlock = (clip.offset * sampleRate) / blockSize;
+      const totalBlocks = (clip.duration * sampleRate) / blockSize;
+      const blocksPerPx = totalBlocks / drawW;
 
       ctx.fillStyle = color;
       const barStep = drawW > 60 ? 2 : 1;
 
       for (let x = 0; x < drawW; x += barStep) {
-        const s0 = startSample + Math.floor(x * samplesPerPx);
-        const s1 = Math.min(ch0.length, s0 + Math.max(1, Math.ceil(samplesPerPx * barStep)));
-        if (s0 >= ch0.length) break;
+        const b0 = Math.max(0, Math.floor(startBlock + x * blocksPerPx));
+        const b1 = Math.min(peaks.length, Math.max(b0 + 1, Math.ceil(startBlock + (x + barStep) * blocksPerPx)));
+        if (b0 >= peaks.length) break;
 
         let maxAbs = 0;
-        const step = Math.max(1, Math.floor((s1 - s0) / 14));
-        for (let i = s0; i < s1; i += step) {
-          let v = ch0[i];
-          if (ch1) v = 0.5 * (v + ch1[i]);
-          const a = Math.abs(v);
-          if (a > maxAbs) maxAbs = a;
+        for (let b = b0; b < b1; b++) {
+          const p = peaks[b];
+          if (p > maxAbs) maxAbs = p;
         }
         const amp = Math.min(1, maxAbs * clip.gain) * (midY - 4);
         const h = Math.max(2, amp * 2);
@@ -109,10 +113,14 @@ export const WaveformClip: React.FC<WaveformClipProps> = React.memo(
           width: `${widthPx}px`,
           borderColor: selected ? '#111315' : `${color}55`,
         }}
-        onMouseDown={(e) => {
+        onPointerDown={(e) => {
           e.stopPropagation();
           onSelect(clip.id);
-          onMouseDownMove(e, clip);
+          onPointerDownMove(e, clip);
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          onDoubleClickOpenMelodyne?.(clip.id);
         }}
       >
         <div
@@ -123,25 +131,26 @@ export const WaveformClip: React.FC<WaveformClipProps> = React.memo(
             borderBottom: `1px solid ${color}25`,
           }}
         >
-          <span>{clip.name}</span>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{clip.name}</span>
+          {hasMelodyne && <span className="clip-melodyne-dot" title="Melodyne edits active">MEL</span>}
         </div>
         <canvas ref={canvasRef} className="clip-wave-canvas" />
         <div
           className="clip-trim-edge left"
           title="Trim clip start"
-          onMouseDown={(e) => {
+          onPointerDown={(e) => {
             e.stopPropagation();
             onSelect(clip.id);
-            onMouseDownTrimLeft(e, clip);
+            onPointerDownTrimLeft(e, clip);
           }}
         />
         <div
           className="clip-trim-edge right"
           title="Trim clip end"
-          onMouseDown={(e) => {
+          onPointerDown={(e) => {
             e.stopPropagation();
             onSelect(clip.id);
-            onMouseDownTrimRight(e, clip);
+            onPointerDownTrimRight(e, clip);
           }}
         />
       </div>

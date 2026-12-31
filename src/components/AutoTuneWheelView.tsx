@@ -277,9 +277,9 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
           <div className="pitch-wheel-ring" />
           {WHEEL_ORDER.map((pc, idx) => {
             const angleRad = ((idx * 30 - 90) * Math.PI) / 180;
-            const radius = 132;
-            const cx = 159 + Math.cos(angleRad) * radius;
-            const cy = 159 + Math.sin(angleRad) * radius;
+            const radiusPct = 41.5;
+            const cxPct = 50 + Math.cos(angleRad) * radiusPct;
+            const cyPct = 50 + Math.sin(angleRad) * radiusPct;
             const inScale = at.enabledNotes[pc];
             const isRoot = pc === at.keyRoot;
             const isActive = at.enabled && voiced && pc === activePc;
@@ -290,7 +290,7 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
                 className={`wheel-note-node ${inScale ? 'in-scale' : ''} ${
                   isRoot ? 'is-root' : ''
                 } ${isActive ? 'is-active' : ''}`}
-                style={{ left: `${cx}px`, top: `${cy}px` }}
+                style={{ left: `${cxPct}%`, top: `${cyPct}%` }}
                 onClick={() => toggleNoteMask(pc)}
                 title={`Click to ${inScale ? 'remove' : 'allow'} ${NOTE_NAMES[pc]} in scale`}
               >
