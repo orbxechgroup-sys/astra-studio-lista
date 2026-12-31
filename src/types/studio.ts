@@ -30,6 +30,8 @@ export interface AutoTuneSettings {
   humanize: number;
   /** 0..100 — dry/wet mix percentage */
   mix: number;
+  /** -12..+12 semitone pitch shift applied after scale quantization */
+  transposeSemitones?: number;
 }
 
 export interface ChannelStripSettings {
@@ -107,6 +109,8 @@ export interface StudioProject {
   metronomeEnabled: boolean;
   countInBars: 0 | 1 | 2;
   snapEnabled: boolean;
+  masterVolumeDb?: number;
+  masterLimiterEnabled?: boolean;
   loop: LoopRegion;
   tracks: StudioTrack[];
   createdAt: number;

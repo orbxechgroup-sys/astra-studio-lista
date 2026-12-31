@@ -1,5 +1,5 @@
 import React from 'react';
-import { RotateCcw } from 'lucide-react';
+import { RotateCcw, ShieldCheck } from 'lucide-react';
 import type { ChannelStripSettings, StudioTrack, TrackMeterLevel } from '../types/studio';
 import { formatDb } from '../audio/pitchMath';
 import { createDefaultChannelStrip } from '../audio/defaults';
@@ -8,23 +8,34 @@ interface MixFxViewProps {
   tracks: StudioTrack[];
   selectedTrackId: string | null;
   meters: Record<string, TrackMeterLevel>;
+  compReductions: Record<string, number>;
   masterMeter: TrackMeterLevel;
+  masterVolumeDb: number;
+  masterLimiterEnabled: boolean;
   onSelectTrack: (trackId: string) => void;
   onUpdateTrack: (trackId: string, patch: Partial<StudioTrack>) => void;
   onUpdateChannel: (trackId: string, patch: Partial<ChannelStripSettings>) => void;
+  onUpdateMaster: (patch: { masterVolumeDb?: number; masterLimiterEnabled?: boolean }) => void;
+  onResetMasterClip: () => void;
 }
 
 export const MixFxView: React.FC<MixFxViewProps> = ({
   tracks,
   selectedTrackId,
   meters,
+  compReductions,
   masterMeter,
+  masterVolumeDb,
+  masterLimiterEnabled,
   onSelectTrack,
   onUpdateTrack,
   onUpdateChannel,
+  onUpdateMaster,
+  onResetMasterClip,
 }) => {
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId) ?? tracks[0] ?? null;
   const ch = selectedTrack?.channel;
+  const grDb = selectedTrack ? compReductions[selectedTrack.id] ?? 0 : 0;
 
   const meterPct = (val: number) => `${Math.min(100, Math.round(Math.pow(val, 0.55) * 100))}%`;
 
@@ -76,8 +87,10 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
                   onChange={(e) =>
                     onUpdateTrack(track.id, { volumeDb: parseFloat(e.target.value) })
                   }
+                  onDoubleClick={() => onUpdateTrack(track.id, { volumeDb: 0 })}
                   onClick={(e) => e.stopPropagation()}
                   aria-label={`${track.name} volume`}
+                  title="Double-click to reset to 0.0 dB"
                 />
                 <div className="led-meter-col">
                   <div className="led-meter-fill" style={{ height: meterPct(m.peak) }} />
@@ -89,10 +102,10 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
                   fontFamily: 'var(--font-mono)',
                   fontSize: 10.5,
                   textAlign: 'center',
-                  color: '#5d6470',
+                  color: m.clipped ? '#dc2626' : '#5d6470',
                 }}
               >
-                {formatDb(track.volumeDb)}
+                {m.clipped ? 'CLIP' : formatDb(track.volumeDb)}
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -105,8 +118,10 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
                   step={0.02}
                   value={track.pan}
                   onChange={(e) => onUpdateTrack(track.id, { pan: parseFloat(e.target.value) })}
+                  onDoubleClick={() => onUpdateTrack(track.id, { pan: 0 })}
                   onClick={(e) => e.stopPropagation()}
                   aria-label={`${track.name} pan`}
+                  title="Double-click to center pan"
                 />
               </div>
 
@@ -148,12 +163,24 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
           );
         })}
 
-        {/* Master Bus */}
+        {/* Master Bus with live Volume Fader, Limiter toggle, and clickable Clip reset */}
         <div className="mixer-strip-card master">
           <div style={{ fontSize: 11.5, fontWeight: 700, textAlign: 'center', letterSpacing: '0.06em' }}>
             MASTER
           </div>
           <div className="mixer-fader-well">
+            <input
+              type="range"
+              className="vert-slider"
+              min={-60}
+              max={6}
+              step={0.5}
+              value={masterVolumeDb}
+              onChange={(e) => onUpdateMaster({ masterVolumeDb: parseFloat(e.target.value) })}
+              onDoubleClick={() => onUpdateMaster({ masterVolumeDb: 0 })}
+              aria-label="Master volume"
+              title="Double-click to reset to 0.0 dB"
+            />
             <div className="led-meter-col">
               <div className="led-meter-fill" style={{ height: meterPct(masterMeter.peakL) }} />
             </div>
@@ -161,27 +188,47 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
               <div className="led-meter-fill" style={{ height: meterPct(masterMeter.peakR) }} />
             </div>
           </div>
-          <div
+          <button
+            type="button"
+            onClick={onResetMasterClip}
             style={{
+              border: 'none',
+              background: masterMeter.clipped ? 'rgba(220,38,38,0.22)' : 'transparent',
+              borderRadius: 6,
+              padding: '2px 4px',
               fontFamily: 'var(--font-mono)',
               fontSize: 10.5,
               textAlign: 'center',
-              color: masterMeter.clipped ? '#ff6b68' : 'rgba(255,255,255,0.65)',
+              color: masterMeter.clipped ? '#ff6b68' : 'rgba(255,255,255,0.75)',
             }}
+            title={masterMeter.clipped ? 'Click to clear clip indicator' : 'Master output level'}
           >
-            {masterMeter.clipped ? 'CLIP' : 'LIMIT -0.8dB'}
-          </div>
-          <div style={{ fontSize: 10, textAlign: 'center', color: 'rgba(255,255,255,0.45)' }}>
-            True-Peak Safe
-          </div>
+            {masterMeter.clipped ? 'CLIP · RESET' : formatDb(masterVolumeDb)}
+          </button>
+          <button
+            type="button"
+            className="mini-chip"
+            style={{
+              width: '100%',
+              background: masterLimiterEnabled ? 'rgba(234,88,43,0.25)' : 'rgba(255,255,255,0.08)',
+              borderColor: masterLimiterEnabled ? '#ea582b' : 'rgba(255,255,255,0.18)',
+              color: '#fff',
+              fontSize: 9.5,
+            }}
+            onClick={() => onUpdateMaster({ masterLimiterEnabled: !masterLimiterEnabled })}
+            title="Toggle -0.8 dBFS safety limiter on master bus"
+          >
+            <ShieldCheck size={10} />
+            {masterLimiterEnabled ? 'LIMIT ON' : 'LIMIT OFF'}
+          </button>
         </div>
       </div>
 
-      {/* Direct Channel Strip Controls (NO presets) */}
+      {/* Direct Channel Strip Controls */}
       {selectedTrack && ch && (
         <>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span
                 style={{
                   width: 10,
@@ -210,10 +257,10 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
           </div>
 
           <div className="fx-grid">
-            {/* Gain & High-Pass */}
+            {/* Gain, Gate & High-Pass */}
             <div className="fx-card">
               <div className="fx-card-head">
-                <span className="fx-card-title">Input & Filter</span>
+                <span className="fx-card-title">Input, Gate & Filter</span>
                 <button
                   className={`mini-chip ${ch.highPassEnabled ? 'tune-on' : ''}`}
                   onClick={() =>
@@ -238,6 +285,26 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
                   onChange={(e) =>
                     onUpdateChannel(selectedTrack.id, { inputGainDb: parseFloat(e.target.value) })
                   }
+                  onDoubleClick={() => onUpdateChannel(selectedTrack.id, { inputGainDb: 0 })}
+                />
+              </div>
+              <div className="param-group">
+                <div className="param-label-row">
+                  <span>Noise Gate</span>
+                  <span>{ch.gateThresholdDb <= -71.5 ? 'OFF' : `${ch.gateThresholdDb} dB`}</span>
+                </div>
+                <input
+                  type="range"
+                  className="cer-slider"
+                  min={-72}
+                  max={-18}
+                  step={1}
+                  value={ch.gateThresholdDb}
+                  onChange={(e) =>
+                    onUpdateChannel(selectedTrack.id, { gateThresholdDb: Number(e.target.value) })
+                  }
+                  onDoubleClick={() => onUpdateChannel(selectedTrack.id, { gateThresholdDb: -72 })}
+                  title="Double-click to turn off noise gate"
                 />
               </div>
               <div className="param-group">
@@ -260,7 +327,10 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
               <div className="param-group">
                 <div className="param-label-row">
                   <span>Compressor</span>
-                  <span>{ch.compAmount}%</span>
+                  <span>
+                    {ch.compAmount}%
+                    {grDb < -0.3 ? ` (GR ${grDb.toFixed(1)}dB)` : ''}
+                  </span>
                 </div>
                 <input
                   type="range"
@@ -273,6 +343,14 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
                     onUpdateChannel(selectedTrack.id, { compAmount: Number(e.target.value) })
                   }
                 />
+                {grDb < -0.1 && (
+                  <div className="progress-track" style={{ height: 4 }}>
+                    <div
+                      className="progress-fill"
+                      style={{ width: `${Math.min(100, Math.abs(grDb) * 6)}%`, background: '#d97706' }}
+                    />
+                  </div>
+                )}
               </div>
             </div>
 
@@ -296,6 +374,7 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
                   onChange={(e) =>
                     onUpdateChannel(selectedTrack.id, { eqLowDb: parseFloat(e.target.value) })
                   }
+                  onDoubleClick={() => onUpdateChannel(selectedTrack.id, { eqLowDb: 0 })}
                 />
               </div>
               <div className="param-group">
@@ -313,6 +392,7 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
                   onChange={(e) =>
                     onUpdateChannel(selectedTrack.id, { eqMidDb: parseFloat(e.target.value) })
                   }
+                  onDoubleClick={() => onUpdateChannel(selectedTrack.id, { eqMidDb: 0 })}
                 />
               </div>
               <div className="param-group">
@@ -330,6 +410,7 @@ export const MixFxView: React.FC<MixFxViewProps> = ({
                   onChange={(e) =>
                     onUpdateChannel(selectedTrack.id, { eqHighDb: parseFloat(e.target.value) })
                   }
+                  onDoubleClick={() => onUpdateChannel(selectedTrack.id, { eqHighDb: 0 })}
                 />
               </div>
             </div>

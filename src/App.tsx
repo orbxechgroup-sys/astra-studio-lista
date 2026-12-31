@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Disc3,
   Download,
+  HelpCircle,
   Magnet,
   Mic,
   Pause,
@@ -48,6 +49,7 @@ import {
 } from './audio/pitchMath';
 import { studioAudio, type LiveRecordingState } from './audio/audioEngine';
 import { generateDemoInstrumental } from './audio/demoBeat';
+import { detectMusicalKey } from './audio/keyDetector';
 import {
   clearAllStudioData,
   deleteAudioBufferFromDb,
@@ -94,6 +96,7 @@ export function App() {
   const [pixelsPerSecond, setPixelsPerSecond] = useState(56);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showSessionPopover, setShowSessionPopover] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [saving, setSaving] = useState(false);
   const [bufferVersion, setBufferVersion] = useState(0);
@@ -104,6 +107,7 @@ export function App() {
   const [countInRemaining, setCountInRemaining] = useState(0);
   const [playheadSec, setPlayheadSec] = useState(0);
   const [meters, setMeters] = useState<Record<string, TrackMeterLevel>>({});
+  const [compReductions, setCompReductions] = useState<Record<string, number>>({});
   const [masterMeter, setMasterMeter] = useState<TrackMeterLevel>({
     peak: 0,
     rms: 0,
@@ -120,6 +124,7 @@ export function App() {
   const tapTimesRef = useRef<number[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const importTargetTrackRef = useRef<string | null>(null);
+  const isCountingInRef = useRef(false);
 
   const showToast = useCallback((msg: string, error = false) => {
     setToast({ msg, error });
@@ -208,7 +213,7 @@ export function App() {
     [projects]
   );
 
-  // Wire telemetry & live recording callbacks
+  // Wire telemetry, live recording & transport auto-stop callbacks
   useEffect(() => {
     studioAudio.setTelemetryListener((t) => {
       setTelemetry(t);
@@ -216,25 +221,48 @@ export function App() {
     studioAudio.setLiveRecordingListener((state) => {
       setLiveRecording(state);
     });
+    studioAudio.setTransportEndListener(() => {
+      setIsPlaying(false);
+      setPlayheadSec(studioAudio.getCurrentTime());
+    });
     return () => {
       studioAudio.setTelemetryListener(null);
       studioAudio.setLiveRecordingListener(null);
+      studioAudio.setTransportEndListener(null);
     };
   }, []);
 
+  // Warn before closing tab while recording or saving
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (isRecording || saving) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isRecording, saving]);
+
   // Sync active project changes into AudioEngine & auto-save to IndexedDB
   const saveTimeoutRef = useRef<number | null>(null);
+  const startSaveTimeoutRef = useRef<number | null>(null);
   useEffect(() => {
     if (!activeProject) return;
     studioAudio.syncProject(activeProject);
     if (!settings.autoSaveEnabled) return;
 
-    setSaving(true);
+    if (startSaveTimeoutRef.current) window.clearTimeout(startSaveTimeoutRef.current);
     if (saveTimeoutRef.current) window.clearTimeout(saveTimeoutRef.current);
+
+    startSaveTimeoutRef.current = window.setTimeout(() => setSaving(true), 0);
     saveTimeoutRef.current = window.setTimeout(async () => {
       await saveProjectToDb(activeProject);
       setSaving(false);
     }, 350);
+
+    return () => {
+      if (startSaveTimeoutRef.current) window.clearTimeout(startSaveTimeoutRef.current);
+    };
   }, [activeProject, settings.autoSaveEnabled]);
 
   // Real-time 60fps animation loop for playhead & meters
@@ -248,10 +276,13 @@ export function App() {
       if (route === 'studio' && activeProject && now - lastMeterUpdate > 50) {
         lastMeterUpdate = now;
         const nextMeters: Record<string, TrackMeterLevel> = {};
+        const nextGr: Record<string, number> = {};
         for (const t of activeProject.tracks) {
           nextMeters[t.id] = studioAudio.getTrackMeter(t.id);
+          nextGr[t.id] = studioAudio.getCompressorReduction(t.id);
         }
         setMeters(nextMeters);
+        setCompReductions(nextGr);
         setMasterMeter(studioAudio.getMasterMeter());
       }
       raf = requestAnimationFrame(tick);
@@ -860,6 +891,7 @@ export function App() {
   }, [activeProject, isPlaying, isRecording, playheadSec, settings, mutateProject, showToast]);
 
   const handleStop = useCallback(async () => {
+    isCountingInRef.current = false;
     studioAudio.cancelCountIn();
     setCountInRemaining(0);
     if (isRecording) {
@@ -886,6 +918,12 @@ export function App() {
 
   const handleRecordToggle = useCallback(async () => {
     if (!activeProject) return;
+    if (isCountingInRef.current) {
+      isCountingInRef.current = false;
+      studioAudio.cancelCountIn();
+      setCountInRemaining(0);
+      return;
+    }
     if (isRecording) {
       await handleStop();
       return;
@@ -909,12 +947,14 @@ export function App() {
       await studioAudio.ensureMicrophone(settings);
 
       if (activeProject.countInBars > 0 && !isPlaying) {
+        isCountingInRef.current = true;
         const proceed = await studioAudio.runCountIn(
           activeProject.bpm,
           activeProject.countInBars,
           activeProject.timeSignatureNumerator,
           (rem) => setCountInRemaining(rem)
         );
+        isCountingInRef.current = false;
         setCountInRemaining(0);
         if (!proceed) return;
       }
@@ -925,6 +965,7 @@ export function App() {
       setIsPlaying(true);
       setSelectedTrackId(armedTrack.id);
     } catch (err) {
+      isCountingInRef.current = false;
       setCountInRemaining(0);
       showToast(
         err instanceof Error
@@ -954,10 +995,67 @@ export function App() {
     }
   }, [mutateProject]);
 
+  const handleAutoDetectKey = useCallback(() => {
+    if (!activeProject) return;
+    const instClip = activeProject.tracks
+      .filter((t) => t.kind === 'instrumental')
+      .flatMap((t) => t.clips)
+      .find((c) => studioAudio.getBuffer(c.bufferId));
+
+    const anyClip =
+      instClip ||
+      activeProject.tracks.flatMap((t) => t.clips).find((c) => studioAudio.getBuffer(c.bufferId));
+
+    if (!anyClip) {
+      showToast('Import an instrumental or beat first to detect its key', true);
+      return;
+    }
+
+    const buf = studioAudio.getBuffer(anyClip.bufferId);
+    if (!buf) {
+      showToast('Audio buffer not loaded yet — try again in a moment', true);
+      return;
+    }
+
+    const result = detectMusicalKey(buf);
+    const mask = buildScaleMask(result.keyRoot, result.scale);
+    mutateProject((p) => ({
+      ...p,
+      tracks: p.tracks.map((t) =>
+        t.kind === 'vocal'
+          ? {
+              ...t,
+              autoTune: {
+                ...t.autoTune,
+                keyRoot: result.keyRoot,
+                scale: result.scale,
+                enabledNotes: [...mask],
+              },
+            }
+          : t
+      ),
+    }));
+    showToast(`Detected ${result.label} (${Math.round(result.confidence * 100)}% confidence)`);
+  }, [activeProject, mutateProject, showToast]);
+
+  const handleUpdateMaster = useCallback(
+    (patch: { masterVolumeDb?: number; masterLimiterEnabled?: boolean }) => {
+      mutateProject((p) => ({ ...p, ...patch }), false);
+    },
+    [mutateProject]
+  );
+
   // Global keyboard shortcuts inside Studio
   useEffect(() => {
-    if (route !== 'studio' || showExportModal) return;
+    if (route !== 'studio') return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowExportModal(false);
+        setShowSessionPopover(false);
+        setShowShortcuts(false);
+        return;
+      }
+      if (showExportModal || showSessionPopover || showShortcuts) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -976,6 +1074,17 @@ export function App() {
         mutateProject((p) => ({ ...p, loop: { ...p.loop, enabled: !p.loop.enabled } }), false);
       } else if (e.key === 'c' || e.key === 'C') {
         mutateProject((p) => ({ ...p, metronomeEnabled: !p.metronomeEnabled }), false);
+      } else if (e.key === 'm' || e.key === 'M') {
+        if (selectedTrackId && activeProject) {
+          const tr = activeProject.tracks.find((t) => t.id === selectedTrackId);
+          if (tr) handleUpdateTrack(tr.id, { muted: !tr.muted });
+        }
+      } else if (e.key === '1') {
+        setStudioTab('tracks');
+      } else if (e.key === '2') {
+        setStudioTab('autotune');
+      } else if (e.key === '3') {
+        setStudioTab('mix');
       } else if (e.key === 's' || e.key === 'S') {
         if (!e.metaKey && !e.ctrlKey) handleSplitClipAtPlayhead();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
@@ -991,11 +1100,16 @@ export function App() {
   }, [
     route,
     showExportModal,
+    showSessionPopover,
+    showShortcuts,
     selectedClipId,
+    selectedTrackId,
+    activeProject,
     handlePlayPause,
     handleRecordToggle,
     handleReturnToStart,
     handleSplitClipAtPlayhead,
+    handleUpdateTrack,
     handleUndo,
     handleRedo,
     handleDeleteClip,
@@ -1016,7 +1130,8 @@ export function App() {
   // Export JSON backup of all metadata & settings
   const handleExportMetadataBackup = () => {
     const payload = {
-      app: 'Astra Studio Lista',
+      app: 'SynQ',
+      version: 1,
       exportedAt: new Date().toISOString(),
       settings,
       folders,
@@ -1026,11 +1141,56 @@ export function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `astra-studio-lista-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `synq-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
-    showToast('Downloaded JSON backup');
+    showToast('Downloaded SynQ JSON backup');
   };
+
+  // Import JSON backup metadata (merges folders/projects and restores settings)
+  const handleImportMetadataBackup = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as {
+          settings?: Partial<AppSettings>;
+          folders?: StudioFolder[];
+          projects?: StudioProject[];
+        };
+        if (!parsed || (!Array.isArray(parsed.projects) && !Array.isArray(parsed.folders) && !parsed.settings)) {
+          showToast('Invalid SynQ backup JSON file', true);
+          return;
+        }
+        if (parsed.settings) {
+          const mergedSettings = { ...createDefaultAppSettings(), ...parsed.settings };
+          await saveSettingsToDb(mergedSettings);
+          setSettings(mergedSettings);
+        }
+        if (Array.isArray(parsed.folders) && parsed.folders.length > 0) {
+          const validFolders = parsed.folders.filter((f) => f && f.id && f.name);
+          for (const f of validFolders) await saveFolderToDb(f);
+          setFolders((prev) => {
+            const map = new Map(prev.map((x) => [x.id, x]));
+            for (const f of validFolders) map.set(f.id, f);
+            return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+          });
+        }
+        if (Array.isArray(parsed.projects) && parsed.projects.length > 0) {
+          const validProjects = parsed.projects.filter((p) => p && p.id && p.name && Array.isArray(p.tracks));
+          for (const p of validProjects) await saveProjectToDb(p);
+          setProjects((prev) => {
+            const map = new Map(prev.map((x) => [x.id, x]));
+            for (const p of validProjects) map.set(p.id, p);
+            return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+          });
+        }
+        showToast('Backup metadata imported into SynQ');
+      } catch {
+        showToast('Failed to read backup JSON file', true);
+      }
+    },
+    [showToast]
+  );
 
   const handleResetAllData = async () => {
     studioAudio.stop();
@@ -1044,7 +1204,7 @@ export function App() {
     setProjects([starter]);
     setActiveProjectId(null);
     setRoute('library');
-    showToast('Studio data cleared');
+    showToast('SynQ data cleared');
   };
 
   // Selected track & clip lookup
@@ -1065,11 +1225,16 @@ export function App() {
     return studioAudio.getBuffersMap();
   }, [bufferVersion]);
 
+  const hasInstrumentalAudio = useMemo(() => {
+    if (!activeProject) return false;
+    return activeProject.tracks.some((t) => t.clips.some((c) => buffersMap.has(c.bufferId)));
+  }, [activeProject, buffersMap]);
+
   if (!hydrated) {
     return (
       <div className="app-frame" style={{ alignItems: 'center', justifyContent: 'center' }}>
         <div className="brand-disc" style={{ marginBottom: 12 }} />
-        <strong style={{ fontSize: 15 }}>Loading Astra Studio Lista…</strong>
+        <strong style={{ fontSize: 15 }}>Loading SynQ…</strong>
       </div>
     );
   }
@@ -1125,6 +1290,7 @@ export function App() {
           settings={settings}
           onUpdateSettings={handleUpdateSettings}
           onExportMetadataBackup={handleExportMetadataBackup}
+          onImportMetadataBackup={handleImportMetadataBackup}
           onResetAllData={handleResetAllData}
           onBack={() => setRoute(activeProject ? 'studio' : 'library')}
         />
@@ -1191,8 +1357,17 @@ export function App() {
               </button>
               <button
                 className="circle-icon-btn sm"
+                onClick={() => setShowShortcuts(true)}
+                title="Keyboard Shortcuts"
+                aria-label="Keyboard Shortcuts"
+              >
+                <HelpCircle size={15} />
+              </button>
+              <button
+                className="circle-icon-btn sm"
                 onClick={() => setRoute('settings')}
                 title="All Studio Settings"
+                aria-label="All Studio Settings"
               >
                 <Settings size={15} />
               </button>
@@ -1308,9 +1483,12 @@ export function App() {
                 track={selectedTrack}
                 vocalTracks={vocalTracks}
                 telemetry={telemetry}
+                hasInstrumentalAudio={hasInstrumentalAudio}
                 onSelectTrack={setSelectedTrackId}
+                onUpdateTrack={handleUpdateTrack}
                 onUpdateAutoTune={handleUpdateAutoTune}
                 onApplyKeyToAll={handleApplyKeyToAll}
+                onAutoDetectKey={handleAutoDetectKey}
               />
             )}
 
@@ -1319,10 +1497,15 @@ export function App() {
                 tracks={activeProject.tracks}
                 selectedTrackId={selectedTrackId}
                 meters={meters}
+                compReductions={compReductions}
                 masterMeter={masterMeter}
+                masterVolumeDb={activeProject.masterVolumeDb ?? 0}
+                masterLimiterEnabled={activeProject.masterLimiterEnabled !== false}
                 onSelectTrack={setSelectedTrackId}
                 onUpdateTrack={handleUpdateTrack}
                 onUpdateChannel={handleUpdateChannel}
+                onUpdateMaster={handleUpdateMaster}
+                onResetMasterClip={() => studioAudio.resetMasterClip()}
               />
             )}
           </main>
@@ -1533,6 +1716,74 @@ export function App() {
           <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: '0.14em', textTransform: 'uppercase' }}>
             Get ready…
           </span>
+        </div>
+      )}
+
+      {/* Keyboard Shortcuts Modal */}
+      {showShortcuts && (
+        <div className="modal-backdrop" onClick={() => setShowShortcuts(false)}>
+          <div className="modal-card narrow" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <h3>Keyboard Shortcuts</h3>
+              <button
+                className="circle-icon-btn sm"
+                onClick={() => setShowShortcuts(false)}
+                aria-label="Close shortcuts"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body" style={{ gap: 8 }}>
+              {[
+                ['Space', 'Play / Pause'],
+                ['R', 'Record / Stop (or Cancel Count-In)'],
+                ['Enter / Home', 'Return to Start'],
+                ['L', 'Toggle Loop Region'],
+                ['C', 'Toggle Metronome Click'],
+                ['M', 'Mute / Unmute Selected Track'],
+                ['S', 'Split Selected Clip at Playhead'],
+                ['1 / 2 / 3', 'Switch Tracks / Auto-Tune / Mix & FX'],
+                ['Ctrl / Cmd + Z', 'Undo'],
+                ['Ctrl / Cmd + Shift + Z', 'Redo'],
+                ['Delete / Backspace', 'Delete Selected Clip'],
+                ['Esc', 'Close Modal'],
+              ].map(([key, action]) => (
+                <div
+                  key={key}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '6px 10px',
+                    background: '#f4f4f1',
+                    borderRadius: 8,
+                    fontSize: 12,
+                  }}
+                >
+                  <span style={{ color: '#5d6470' }}>{action}</span>
+                  <kbd
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: 11,
+                      fontWeight: 600,
+                      background: '#fff',
+                      border: '1px solid rgba(17,19,21,0.14)',
+                      borderRadius: 5,
+                      padding: '2px 7px',
+                    }}
+                  >
+                    {key}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+            <div className="modal-foot">
+              <span style={{ fontSize: 11, color: '#8c939f' }}>Double-click mixer sliders to reset</span>
+              <button className="btn-ink" onClick={() => setShowShortcuts(false)}>
+                Got it
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

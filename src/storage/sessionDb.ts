@@ -1,6 +1,7 @@
 import type { AppSettings, StudioFolder, StudioProject } from '../types/studio';
 
-const DB_NAME = 'astra-studio-lista-db';
+const DB_NAME = 'synq-studio-db';
+const LEGACY_DB_NAME = 'astra-studio-lista-db';
 const DB_VERSION = 2;
 const STORE_PROJECTS = 'projects';
 const STORE_FOLDERS = 'folders';
@@ -16,9 +17,11 @@ export interface StoredAudioRecord {
   channels: Float32Array[];
 }
 
-function openDb(): Promise<IDBDatabase> {
+let migrationPromise: Promise<void> | null = null;
+
+function openNamedDb(name: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    const req = indexedDB.open(name, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_PROJECTS)) {
@@ -39,6 +42,87 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
+/**
+ * Seamless one-time migration from the legacy Astra Studio Lista IndexedDB database
+ * into `synq-studio-db` if the new DB is empty and the legacy DB has data.
+ */
+async function ensureMigrated(): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  if (!migrationPromise) {
+    migrationPromise = (async () => {
+      try {
+        if (indexedDB.databases) {
+          const dbs = await indexedDB.databases();
+          const hasLegacy = dbs.some((d) => d.name === LEGACY_DB_NAME);
+          if (!hasLegacy) return;
+        } else {
+          return;
+        }
+
+        const targetDb = await openNamedDb(DB_NAME);
+        const existingCount = await new Promise<number>((res) => {
+          const req = targetDb.transaction(STORE_PROJECTS, 'readonly').objectStore(STORE_PROJECTS).count();
+          req.onsuccess = () => res(req.result || 0);
+          req.onerror = () => res(0);
+        });
+        if (existingCount > 0) {
+          targetDb.close();
+          return;
+        }
+
+        const legacyDb = await openNamedDb(LEGACY_DB_NAME);
+        const [projects, folders, audio, settings] = await Promise.all([
+          new Promise<StudioProject[]>((res) => {
+            const r = legacyDb.transaction(STORE_PROJECTS, 'readonly').objectStore(STORE_PROJECTS).getAll();
+            r.onsuccess = () => res((r.result as StudioProject[]) ?? []);
+            r.onerror = () => res([]);
+          }),
+          new Promise<StudioFolder[]>((res) => {
+            const r = legacyDb.transaction(STORE_FOLDERS, 'readonly').objectStore(STORE_FOLDERS).getAll();
+            r.onsuccess = () => res((r.result as StudioFolder[]) ?? []);
+            r.onerror = () => res([]);
+          }),
+          new Promise<StoredAudioRecord[]>((res) => {
+            const r = legacyDb.transaction(STORE_AUDIO, 'readonly').objectStore(STORE_AUDIO).getAll();
+            r.onsuccess = () => res((r.result as StoredAudioRecord[]) ?? []);
+            r.onerror = () => res([]);
+          }),
+          new Promise<AppSettings | null>((res) => {
+            const r = legacyDb.transaction(STORE_SETTINGS, 'readonly').objectStore(STORE_SETTINGS).get(SETTINGS_KEY);
+            r.onsuccess = () => res((r.result as AppSettings) ?? null);
+            r.onerror = () => res(null);
+          }),
+        ]);
+        legacyDb.close();
+
+        if (projects.length > 0 || folders.length > 0 || audio.length > 0 || settings) {
+          await new Promise<void>((resolve, reject) => {
+            const tx = targetDb.transaction(
+              [STORE_PROJECTS, STORE_FOLDERS, STORE_SETTINGS, STORE_AUDIO],
+              'readwrite'
+            );
+            for (const p of projects) tx.objectStore(STORE_PROJECTS).put(p);
+            for (const f of folders) tx.objectStore(STORE_FOLDERS).put(f);
+            for (const a of audio) tx.objectStore(STORE_AUDIO).put(a);
+            if (settings) tx.objectStore(STORE_SETTINGS).put(settings, SETTINGS_KEY);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+          });
+        }
+        targetDb.close();
+      } catch (err) {
+        console.warn('SynQ: legacy database migration skipped', err);
+      }
+    })();
+  }
+  await migrationPromise;
+}
+
+async function openDb(): Promise<IDBDatabase> {
+  await ensureMigrated();
+  return openNamedDb(DB_NAME);
+}
+
 // -------- Projects CRUD --------
 export async function listProjectsFromDb(): Promise<StudioProject[]> {
   try {
@@ -52,7 +136,7 @@ export async function listProjectsFromDb(): Promise<StudioProject[]> {
     db.close();
     return list.sort((a, b) => b.updatedAt - a.updatedAt);
   } catch (err) {
-    console.warn('Astra Studio: failed to list projects', err);
+    console.warn('SynQ: failed to list projects', err);
     return [];
   }
 }
@@ -68,7 +152,7 @@ export async function saveProjectToDb(project: StudioProject): Promise<void> {
     });
     db.close();
   } catch (err) {
-    console.warn('Astra Studio: failed to save project', err);
+    console.warn('SynQ: failed to save project', err);
   }
 }
 
@@ -83,7 +167,7 @@ export async function deleteProjectFromDb(projectId: string): Promise<void> {
     });
     db.close();
   } catch (err) {
-    console.warn('Astra Studio: failed to delete project', err);
+    console.warn('SynQ: failed to delete project', err);
   }
 }
 
@@ -100,7 +184,7 @@ export async function listFoldersFromDb(): Promise<StudioFolder[]> {
     db.close();
     return list.sort((a, b) => b.updatedAt - a.updatedAt);
   } catch (err) {
-    console.warn('Astra Studio: failed to list folders', err);
+    console.warn('SynQ: failed to list folders', err);
     return [];
   }
 }
@@ -116,7 +200,7 @@ export async function saveFolderToDb(folder: StudioFolder): Promise<void> {
     });
     db.close();
   } catch (err) {
-    console.warn('Astra Studio: failed to save folder', err);
+    console.warn('SynQ: failed to save folder', err);
   }
 }
 
@@ -131,7 +215,7 @@ export async function deleteFolderFromDb(folderId: string): Promise<void> {
     });
     db.close();
   } catch (err) {
-    console.warn('Astra Studio: failed to delete folder', err);
+    console.warn('SynQ: failed to delete folder', err);
   }
 }
 
@@ -148,7 +232,7 @@ export async function loadSettingsFromDb(): Promise<AppSettings | null> {
     db.close();
     return settings;
   } catch (err) {
-    console.warn('Astra Studio: failed to load settings', err);
+    console.warn('SynQ: failed to load settings', err);
     return null;
   }
 }
@@ -164,7 +248,7 @@ export async function saveSettingsToDb(settings: AppSettings): Promise<void> {
     });
     db.close();
   } catch (err) {
-    console.warn('Astra Studio: failed to save settings', err);
+    console.warn('SynQ: failed to save settings', err);
   }
 }
 
@@ -191,7 +275,7 @@ export async function saveAudioBufferToDb(id: string, buffer: AudioBuffer): Prom
     });
     db.close();
   } catch (err) {
-    console.warn('Astra Studio: failed to save audio buffer', err);
+    console.warn('SynQ: failed to save audio buffer', err);
   }
 }
 
@@ -220,7 +304,7 @@ export async function loadAudioBufferFromDb(
     }
     return buffer;
   } catch (err) {
-    console.warn('Astra Studio: failed to load audio buffer', err);
+    console.warn('SynQ: failed to load audio buffer', err);
     return null;
   }
 }
@@ -236,7 +320,7 @@ export async function deleteAudioBufferFromDb(id: string): Promise<void> {
     });
     db.close();
   } catch (err) {
-    console.warn('Astra Studio: failed to delete audio buffer', err);
+    console.warn('SynQ: failed to delete audio buffer', err);
   }
 }
 
@@ -270,8 +354,53 @@ export async function duplicateAudioBufferInDb(
     db.close();
     return true;
   } catch (err) {
-    console.warn('Astra Studio: failed to duplicate audio buffer', err);
+    console.warn('SynQ: failed to duplicate audio buffer', err);
     return false;
+  }
+}
+
+export async function pruneOrphanedAudioBuffers(): Promise<{ removed: number; freedBytes: number }> {
+  try {
+    const db = await openDb();
+    const [projects, audios] = await Promise.all([
+      new Promise<StudioProject[]>((res, rej) => {
+        const r = db.transaction(STORE_PROJECTS, 'readonly').objectStore(STORE_PROJECTS).getAll();
+        r.onsuccess = () => res((r.result as StudioProject[]) ?? []);
+        r.onerror = () => rej(r.error);
+      }),
+      new Promise<StoredAudioRecord[]>((res, rej) => {
+        const r = db.transaction(STORE_AUDIO, 'readonly').objectStore(STORE_AUDIO).getAll();
+        r.onsuccess = () => res((r.result as StoredAudioRecord[]) ?? []);
+        r.onerror = () => rej(r.error);
+      }),
+    ]);
+
+    const referencedIds = new Set<string>();
+    for (const p of projects) {
+      for (const t of p.tracks) {
+        for (const c of t.clips) referencedIds.add(c.bufferId);
+      }
+    }
+
+    const toDelete = audios.filter((a) => !referencedIds.has(a.id));
+    let freedBytes = 0;
+    if (toDelete.length > 0) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_AUDIO, 'readwrite');
+        const store = tx.objectStore(STORE_AUDIO);
+        for (const a of toDelete) {
+          freedBytes += a.length * a.numberOfChannels * 4;
+          store.delete(a.id);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+    db.close();
+    return { removed: toDelete.length, freedBytes };
+  } catch (err) {
+    console.warn('SynQ: failed to prune orphaned buffers', err);
+    return { removed: 0, freedBytes: 0 };
   }
 }
 
@@ -335,6 +464,6 @@ export async function clearAllStudioData(): Promise<void> {
     });
     db.close();
   } catch (err) {
-    console.warn('Astra Studio: failed to clear all data', err);
+    console.warn('SynQ: failed to clear all data', err);
   }
 }

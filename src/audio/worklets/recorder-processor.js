@@ -1,8 +1,8 @@
 /**
- * Astra Studio Lista — Lossless 32-bit Float PCM Recorder AudioWorklet
+ * SynQ — Lossless 32-bit Float PCM Recorder AudioWorklet
  * Captures raw microphone frames off the main thread without any lossy codec compression.
  */
-class AstraRecorderProcessor extends AudioWorkletProcessor {
+class SynQRecorderProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.recording = false;
@@ -38,4 +38,4 @@ class AstraRecorderProcessor extends AudioWorkletProcessor {
   }
 }
 
-registerProcessor('astra-recorder-processor', AstraRecorderProcessor);
+registerProcessor('synq-recorder-processor', SynQRecorderProcessor);

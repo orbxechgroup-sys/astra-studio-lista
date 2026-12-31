@@ -1,21 +1,25 @@
 /**
- * Astra Studio Lista — Real-Time Auto-Tune AudioWorklet Processor
+ * SynQ — Real-Time Auto-Tune AudioWorklet Processor
  *
  * Uses:
  * 1) YIN Cumulative Mean Normalized Difference pitch detector over a vocal range (65–1050 Hz)
  *    with parabolic interpolation for sub-sample frequency precision.
- * 2) Voicing confidence & RMS gating so sibilants/breaths pass through transparently.
- * 3) Scale quantization with exponential retune-speed smoothing and humanize vibrato relaxation.
- * 4) Dual-head Hann-windowed pitch-period-scaled delay-line pitch shifter for smooth, low-latency tuning.
+ * 2) Voicing confidence, RMS gating, and short hangover so sibilants/breaths pass cleanly
+ *    without abrupt pops at phrase endings.
+ * 3) Scale quantization with exponential retune-speed smoothing, humanize vibrato relaxation,
+ *    and optional semitone transpose (-12..+12).
+ * 4) Dual-head Hann-windowed pitch-period-scaled delay-line pitch shifter with smoothed grain
+ *    length to prevent zipper clicks.
  */
 
-class AstraAutotuneProcessor extends AudioWorkletProcessor {
+class SynQAutotuneProcessor extends AudioWorkletProcessor {
   static get parameterDescriptors() {
     return [
       { name: 'enabled', defaultValue: 1, minValue: 0, maxValue: 1, automationRate: 'k-rate' },
       { name: 'retuneSpeedMs', defaultValue: 18, minValue: 0, maxValue: 150, automationRate: 'k-rate' },
       { name: 'humanize', defaultValue: 20, minValue: 0, maxValue: 100, automationRate: 'k-rate' },
       { name: 'mix', defaultValue: 100, minValue: 0, maxValue: 100, automationRate: 'k-rate' },
+      { name: 'transpose', defaultValue: 0, minValue: -12, maxValue: 12, automationRate: 'k-rate' },
     ];
   }
 
@@ -25,7 +29,7 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
     this.sr = sampleRate;
     this.enabledNotes = new Array(12).fill(true);
 
-    // Analysis ring buffer
+    // Analysis ring buffer (~32 ms at 48 kHz)
     this.analysisSize = 1536;
     this.hopSize = 256;
     this.analysisRing = new Float32Array(this.analysisSize);
@@ -33,14 +37,15 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
     this.analysisWrite = 0;
     this.samplesSinceAnalysis = 0;
 
-    // Delay line for dual-head granular pitch shifter (max ~85 ms)
-    this.delaySize = Math.ceil(this.sr * 0.12);
+    // Delay line for dual-head granular pitch shifter (~140 ms headroom)
+    this.delaySize = Math.ceil(this.sr * 0.14);
     this.delayBufL = new Float32Array(this.delaySize);
     this.delayBufR = new Float32Array(this.delaySize);
     this.delayWrite = 0;
 
-    // Dual read-head phase (0..1)
+    // Dual read-head phase (0..1) and smoothed grain window size
     this.phase = 0;
+    this.smoothedGrainSamples = Math.floor(this.sr * 0.028);
 
     // Pitch state
     this.minLag = Math.max(20, Math.floor(this.sr / 1050)); // ~1050 Hz
@@ -55,6 +60,7 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
     this.centsOff = 0;
     this.clarity = 0;
     this.voiced = false;
+    this.unvoicedHangover = 0;
     this.rms = 0;
 
     // Median smoothing buffer of last 5 voiced MIDI readings
@@ -80,6 +86,8 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
         this.midiHist = [];
         this.smoothedRatio = 1.0;
         this.currentShiftSemitones = 0;
+        this.unvoicedHangover = 0;
+        this.noteHoldTime = 0;
       }
     };
   }
@@ -119,7 +127,7 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
     this.rms = rms;
 
     // Noise/silence gate for pitch detection
-    if (rms < 0.008) {
+    if (rms < 0.0065) {
       return { hz: 0, clarity: 0, voiced: false };
     }
 
@@ -236,10 +244,15 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
     const retuneSpeedMs = parameters.retuneSpeedMs[0];
     const humanize = parameters.humanize[0] / 100;
     const wetMix = parameters.mix[0] / 100;
+    const transpose = Math.round(parameters.transpose[0]);
 
     const hopSec = this.hopSize / this.sr;
     const size = this.delaySize;
     const frames = inL.length;
+
+    const minGrain = Math.floor(this.sr * 0.018);
+    const maxGrain = Math.floor(this.sr * 0.044);
+    const grainSmoothCoeff = 0.0025;
 
     for (let i = 0; i < frames; i++) {
       const sL = inL[i];
@@ -268,9 +281,10 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
         this.clarity = result.clarity;
         this.voiced = result.voiced;
 
-        let targetShiftSemitones = 0;
+        let targetShiftSemitones = this.currentShiftSemitones * 0.65;
 
         if (result.voiced && result.hz > 0) {
+          this.unvoicedHangover = 3;
           const rawMidi = 69 + 12 * Math.log2(result.hz / 440);
           this.midiHist.push(rawMidi);
           if (this.midiHist.length > 5) this.midiHist.shift();
@@ -281,6 +295,7 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
           const useMidi = Math.abs(rawMidi - medMidi) > 7 ? medMidi : rawMidi;
 
           const qMidi = this.quantizeMidi(useMidi);
+          const finalTargetMidi = qMidi + transpose;
           this.detectedHz = result.hz;
           this.detectedMidi = useMidi;
           this.targetMidi = qMidi;
@@ -294,24 +309,39 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
             this.prevTargetMidi = qMidi;
           }
 
-          let diff = qMidi - useMidi;
-          // Limit shift range to reasonable vocal bounds (+/- 7 semitones)
-          if (Math.abs(diff) > 7) diff = 0;
+          let diff = finalTargetMidi - useMidi;
+          // Guard extreme glitches while still allowing full +/-12 transpose
+          if (Math.abs(qMidi - useMidi) > 7) diff = transpose;
 
           // Humanize relaxes correction on sustained steady notes (preserves natural vibrato)
           const holdFactor = Math.min(1, this.noteHoldTime / 0.14);
           const humanizeRelax = 1 - humanize * 0.42 * holdFactor;
-          targetShiftSemitones = diff * humanizeRelax;
+          const correction = (qMidi - useMidi) * humanizeRelax;
+          targetShiftSemitones = Math.abs(qMidi - useMidi) > 7 ? transpose : correction + transpose;
+          void diff;
         } else {
-          this.midiHist = [];
-          this.noteHoldTime = 0;
-          targetShiftSemitones = 0;
+          // Hangover prevents abrupt resets on brief consonant dips
+          if (this.unvoicedHangover > 0) {
+            this.unvoicedHangover--;
+          } else {
+            this.midiHist = [];
+            this.noteHoldTime = 0;
+            targetShiftSemitones = 0;
+          }
         }
 
         // Retune speed smoothing (0ms = near-instant snap)
         const tauSec = Math.max(0.002, retuneSpeedMs / 1000);
-        const alpha = retuneSpeedMs <= 0.5 ? 1.0 : 1.0 - Math.exp(-hopSec / tauSec);
+        const alpha =
+          result.voiced && retuneSpeedMs <= 0.5
+            ? 1.0
+            : result.voiced
+              ? 1.0 - Math.exp(-hopSec / tauSec)
+              : 0.25; // smooth release back to unity on unvoiced segments
         this.currentShiftSemitones += (targetShiftSemitones - this.currentShiftSemitones) * alpha;
+        if (Math.abs(this.currentShiftSemitones) < 0.002 && !result.voiced && this.unvoicedHangover === 0) {
+          this.currentShiftSemitones = 0;
+        }
         this.smoothedRatio = Math.pow(2, this.currentShiftSemitones / 12);
       }
 
@@ -319,17 +349,17 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
         outL[i] = sL;
         outR[i] = sR;
       } else {
-        // Adapt grain window size subtly to detected pitch period (smoother vocal formants)
+        // Smoothly track pitch-period-scaled grain window to prevent zipper clicks
         const periodSamples =
           this.voiced && this.detectedHz > 75
             ? this.sr / this.detectedHz
             : this.sr / 180;
-        const grainSamples = Math.max(
-          Math.floor(this.sr * 0.018),
-          Math.min(Math.floor(this.sr * 0.044), Math.round(periodSamples * 4.5))
-        );
+        const targetGrain = Math.max(minGrain, Math.min(maxGrain, Math.round(periodSamples * 4.5)));
+        this.smoothedGrainSamples += (targetGrain - this.smoothedGrainSamples) * grainSmoothCoeff;
+        const grainSamples = this.smoothedGrainSamples;
 
-        const ratio = this.voiced ? this.smoothedRatio : 1.0;
+        // Smoothly glide ratio even through unvoiced tails (no hard snap to 1.0)
+        const ratio = this.smoothedRatio;
         const speed = 1.0 - ratio;
         this.phase += speed / grainSamples;
         this.phase = this.phase - Math.floor(this.phase);
@@ -345,11 +375,14 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
         const readPosA = this.delayWrite - (baseOffset + phaseA * grainSamples);
         const readPosB = this.delayWrite - (baseOffset + phaseB * grainSamples);
 
-        const wetL = wA * this.readHermite(this.delayBufL, readPosA) + wB * this.readHermite(this.delayBufL, readPosB);
+        const wetL =
+          wA * this.readHermite(this.delayBufL, readPosA) +
+          wB * this.readHermite(this.delayBufL, readPosB);
         const wetR =
           inR === inL
             ? wetL
-            : wA * this.readHermite(this.delayBufR, readPosA) + wB * this.readHermite(this.delayBufR, readPosB);
+            : wA * this.readHermite(this.delayBufR, readPosA) +
+              wB * this.readHermite(this.delayBufR, readPosB);
 
         const dryMix = 1.0 - wetMix;
         outL[i] = sL * dryMix + wetL * wetMix;
@@ -381,4 +414,4 @@ class AstraAutotuneProcessor extends AudioWorkletProcessor {
   }
 }
 
-registerProcessor('astra-autotune-processor', AstraAutotuneProcessor);
+registerProcessor('synq-autotune-processor', SynQAutotuneProcessor);

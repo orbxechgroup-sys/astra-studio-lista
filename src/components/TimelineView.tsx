@@ -170,7 +170,7 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
       const barH = Math.max(2, Math.min(1, peaks[i] * 1.4) * (h - 6));
       ctx.fillRect(x, midY - barH / 2, 1.5, barH);
     }
-  }, [liveRecording, liveRecording?.livePeaks.length, pixelsPerSecond]);
+  }, [liveRecording, liveRecording?.revision, pixelsPerSecond]);
 
   const handleRulerMouseDown = (e: React.MouseEvent) => {
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -484,6 +484,8 @@ export const TimelineView: React.FC<TimelineViewProps> = ({
                       onChange={(e) =>
                         onUpdateTrack(track.id, { volumeDb: parseFloat(e.target.value) })
                       }
+                      onDoubleClick={() => onUpdateTrack(track.id, { volumeDb: 0 })}
+                      title="Double-click to reset to 0.0 dB"
                       aria-label={`${track.name} volume`}
                     />
                     <span style={{ fontFamily: 'var(--font-mono)', fontSize: 9.5, color: '#5d6470', minWidth: 38, textAlign: 'right' }}>

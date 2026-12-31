@@ -1,20 +1,23 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Download,
   Mic,
   RefreshCw,
+  Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type { AppSettings, ScaleId, WavBitDepth } from '../types/studio';
 import { studioAudio } from '../audio/audioEngine';
-import { getStorageStats } from '../storage/sessionDb';
-import { NOTE_NAMES, SCALE_DEFINITIONS, formatBytes } from '../audio/pitchMath';
+import { getStorageStats, pruneOrphanedAudioBuffers } from '../storage/sessionDb';
+import { NOTE_NAMES, SCALE_DEFINITIONS, formatBytes, formatDb, gainToDb } from '../audio/pitchMath';
 
 interface SettingsViewProps {
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onExportMetadataBackup: () => void;
+  onImportMetadataBackup: (file: File) => void;
   onResetAllData: () => void;
   onBack: () => void;
 }
@@ -23,13 +26,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onUpdateSettings,
   onExportMetadataBackup,
+  onImportMetadataBackup,
   onResetAllData,
   onBack,
 }) => {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [testingMic, setTestingMic] = useState(false);
   const [inputPeak, setInputPeak] = useState(0);
+  const [measuredLatencyMs, setMeasuredLatencyMs] = useState<number>(0);
   const [micError, setMicError] = useState('');
+  const [storageMsg, setStorageMsg] = useState('');
   const [stats, setStats] = useState({
     projectCount: 0,
     folderCount: 0,
@@ -37,26 +43,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     estimatedBytes: 0,
   });
   const [confirmReset, setConfirmReset] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
-  const loadDevices = async () => {
+  const loadDevices = useCallback(async () => {
     try {
       const list = await studioAudio.listInputDevices();
       setDevices(list);
     } catch {
       setDevices([]);
     }
-  };
-
-  useEffect(() => {
-    loadDevices();
-    getStorageStats().then(setStats);
   }, []);
 
   useEffect(() => {
-    if (!testingMic) {
-      setInputPeak(0);
-      return;
-    }
+    let active = true;
+    studioAudio
+      .listInputDevices()
+      .then((list) => {
+        if (active) setDevices(list);
+      })
+      .catch(() => {
+        if (active) setDevices([]);
+      });
+    getStorageStats().then((s) => {
+      if (active) setStats(s);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!testingMic) return;
     let raf = 0;
     const tick = () => {
       setInputPeak(studioAudio.getInputMeter().peak);
@@ -70,10 +87,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setMicError('');
     if (testingMic) {
       setTestingMic(false);
+      setInputPeak(0);
       return;
     }
     try {
       await studioAudio.ensureMicrophone(settings);
+      setMeasuredLatencyMs(studioAudio.getMeasuredLatencyMs());
       await loadDevices();
       setTestingMic(true);
     } catch (err) {
@@ -85,15 +104,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handlePruneStorage = async () => {
+    setStorageMsg('');
+    const res = await pruneOrphanedAudioBuffers();
+    const updated = await getStorageStats();
+    setStats(updated);
+    setStorageMsg(
+      res.removed > 0
+        ? `Cleaned ${res.removed} unused audio buffer${res.removed === 1 ? '' : 's'} (${formatBytes(res.freedBytes)} freed).`
+        : 'Storage is already clean — no unused audio buffers found.'
+    );
+  };
+
+  const peakDb = inputPeak > 0.0001 ? gainToDb(inputPeak) : -Infinity;
+
   return (
     <div className="settings-view">
+      <input
+        ref={importInputRef}
+        type="file"
+        accept="application/json,.json"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onImportMetadataBackup(file);
+          e.target.value = '';
+        }}
+      />
+
       <div className="settings-container">
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <button className="circle-icon-btn" onClick={onBack} aria-label="Back">
             <ArrowLeft size={17} />
           </button>
           <div>
-            <h1 style={{ margin: 0, fontSize: 22, letterSpacing: '-0.02em' }}>Studio Settings</h1>
+            <h1 style={{ margin: 0, fontSize: 22, letterSpacing: '-0.02em' }}>SynQ Settings</h1>
             <p style={{ margin: 0, fontSize: 12.5, color: '#8c939f' }}>
               All audio capture, Auto-Tune defaults, export fidelity, and local storage settings.
             </p>
@@ -136,7 +181,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="setting-row">
             <div className="setting-info">
               <strong>Input Signal Test</strong>
-              <span>Verify microphone gain before recording</span>
+              <span>
+                {testingMic
+                  ? `Live peak: ${formatDb(peakDb)}${inputPeak >= 0.96 ? ' (CLIPPING — lower mic gain)' : ''}`
+                  : 'Verify microphone gain before recording'}
+              </span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <div style={{ width: 120, height: 8, background: '#ecebe7', borderRadius: 99, overflow: 'hidden' }}>
@@ -192,12 +241,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="setting-row">
             <div className="setting-info">
               <strong>Latency Compensation</strong>
-              <span>Shifts recorded vocals earlier so takes align cleanly with the instrumental</span>
+              <span>
+                Shifts recorded vocals earlier so takes align cleanly with the instrumental
+                {measuredLatencyMs > 0 ? ` · Browser reports ~${measuredLatencyMs} ms` : ''}
+              </span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 210 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 210, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              {measuredLatencyMs > 0 && (
+                <button
+                  className="btn-pill"
+                  style={{ height: 26, fontSize: 10.5, padding: '0 9px' }}
+                  onClick={() =>
+                    onUpdateSettings({
+                      latencyCompensationMs: Math.max(0, Math.min(250, measuredLatencyMs)),
+                    })
+                  }
+                >
+                  Use {measuredLatencyMs}ms
+                </button>
+              )}
               <input
                 type="range"
                 className="cer-slider coral"
+                style={{ width: 130 }}
                 min={0}
                 max={250}
                 step={2}
@@ -304,7 +370,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <h2>Default Auto-Tune Engine</h2>
             <p className="settings-card-sub">
-              Starting pitch-correction behavior for newly created vocal tracks (no presets needed).
+              Starting pitch-correction behavior for newly created vocal tracks.
             </p>
           </div>
 
@@ -417,6 +483,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
           <div className="setting-row">
             <div className="setting-info">
+              <strong>Restore Metadata Backup</strong>
+              <span>Import a previously exported SynQ JSON backup file</span>
+            </div>
+            <button className="btn-pill" onClick={() => importInputRef.current?.click()}>
+              <Upload size={14} />
+              Import JSON
+            </button>
+          </div>
+          <div className="setting-row">
+            <div className="setting-info">
+              <strong>Clean Unused Audio Buffers</strong>
+              <span>Free disk space from deleted clips and tracks</span>
+            </div>
+            <button className="btn-pill" onClick={handlePruneStorage}>
+              <Sparkles size={14} />
+              Clean Storage
+            </button>
+          </div>
+          {storageMsg && (
+            <div style={{ fontSize: 12, color: '#0d9488', background: 'rgba(13,148,136,0.08)', padding: '8px 12px', borderRadius: 10 }}>
+              {storageMsg}
+            </div>
+          )}
+          <div className="setting-row">
+            <div className="setting-info">
               <strong>Clear All Local Data</strong>
               <span>Deletes every project, folder, recording, and resets settings</span>
             </div>
@@ -432,7 +523,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="modal-backdrop" onClick={() => setConfirmReset(false)}>
           <div className="modal-card narrow" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <h3>Reset all studio data?</h3>
+              <h3>Reset all SynQ data?</h3>
             </div>
             <div className="modal-body">
               <p style={{ margin: 0, color: '#5d6470' }}>

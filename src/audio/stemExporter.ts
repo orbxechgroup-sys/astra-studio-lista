@@ -1,4 +1,3 @@
-import JSZip from 'jszip';
 import type {
   ExportedStemResult,
   ExportOptions,
@@ -6,7 +5,7 @@ import type {
   StudioTrack,
 } from '../types/studio';
 import { dbToGain } from './pitchMath';
-import { processBufferWithAutotune } from './offlineAutotune';
+import { processBufferWithAutotuneAsync } from './offlineAutotune';
 import {
   analyzeAudioBuffer,
   applySafetyLimiterInPlace,
@@ -26,10 +25,66 @@ export function getProjectDuration(project: StudioProject): number {
 }
 
 function sanitizeFileName(name: string): string {
-  return name
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '') || 'track';
+  return (
+    name
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'track'
+  );
+}
+
+/**
+ * Offline studio Noise Gate matching the real-time SynQGateProcessor worklet.
+ */
+function applyNoiseGateInPlace(buffer: AudioBuffer, thresholdDb: number): AudioBuffer {
+  if (thresholdDb <= -71.5) return buffer;
+  const sr = buffer.sampleRate;
+  const numCh = buffer.numberOfChannels;
+  const numFrames = buffer.length;
+
+  const out = new AudioBuffer({ numberOfChannels: numCh, length: numFrames, sampleRate: sr });
+  const srcChannels: Float32Array[] = [];
+  const dstChannels: Float32Array[] = [];
+  for (let c = 0; c < numCh; c++) {
+    srcChannels.push(buffer.getChannelData(c));
+    dstChannels.push(out.getChannelData(c));
+  }
+
+  const openThresh = Math.pow(10, thresholdDb / 20);
+  const closeThresh = openThresh * 0.63;
+  const envAttack = Math.exp(-1 / (0.003 * sr));
+  const envRelease = Math.exp(-1 / (0.06 * sr));
+  const attackCoeff = Math.exp(-1 / (0.004 * sr));
+  const releaseCoeff = Math.exp(-1 / (0.095 * sr));
+  const holdDuration = Math.round(0.08 * sr);
+
+  let env = 0;
+  let gateGain = 1;
+  let holdSamples = 0;
+
+  for (let i = 0; i < numFrames; i++) {
+    let det = 0;
+    for (let c = 0; c < numCh; c++) {
+      const a = Math.abs(srcChannels[c][i]);
+      if (a > det) det = a;
+    }
+
+    if (det > env) env = envAttack * env + (1 - envAttack) * det;
+    else env = envRelease * env + (1 - envRelease) * det;
+
+    if (env >= openThresh) holdSamples = holdDuration;
+    else if (holdSamples > 0) holdSamples--;
+
+    const target = env >= closeThresh || holdSamples > 0 ? 1.0 : 0.0;
+    if (target > gateGain) gateGain = attackCoeff * gateGain + (1 - attackCoeff) * target;
+    else gateGain = releaseCoeff * gateGain + (1 - releaseCoeff) * target;
+
+    for (let c = 0; c < numCh; c++) {
+      dstChannels[c][i] = srcChannels[c][i] * gateGain;
+    }
+  }
+
+  return out;
 }
 
 function createStudioReverbImpulse(ctx: BaseAudioContext, sizePercent: number): AudioBuffer {
@@ -43,9 +98,8 @@ function createStudioReverbImpulse(ctx: BaseAudioContext, sizePercent: number): 
     let seed = 1337 + ch * 7919;
     for (let i = 0; i < length; i++) {
       seed = (seed * 16807) % 2147483647;
-      const noise = (seed / 1073741823.5) - 1;
+      const noise = seed / 1073741823.5 - 1;
       const env = Math.pow(1 - i / length, decay);
-      // Slight pre-delay ramp
       const pre = i < ctx.sampleRate * 0.015 ? i / (ctx.sampleRate * 0.015) : 1;
       data[i] = noise * env * pre;
     }
@@ -53,17 +107,18 @@ function createStudioReverbImpulse(ctx: BaseAudioContext, sizePercent: number): 
   return buffer;
 }
 
-function scheduleTrackClips(
+async function scheduleTrackClips(
   ctx: OfflineAudioContext,
   track: StudioTrack,
   buffers: Map<string, AudioBuffer>,
+  processedCache: Map<string, AudioBuffer>,
   rangeStart: number,
   rangeEnd: number,
   destination: AudioNode,
   applyAutotune: boolean,
   applyChannelStrip: boolean,
   bpm: number
-): boolean {
+): Promise<boolean> {
   const activeClips = track.clips.filter(
     (c) =>
       buffers.has(c.bufferId) &&
@@ -72,7 +127,6 @@ function scheduleTrackClips(
   );
   if (activeClips.length === 0) return false;
 
-  // Build signal chain inside OfflineAudioContext
   const trackInput = ctx.createGain();
   trackInput.gain.value = 1;
 
@@ -141,7 +195,7 @@ function scheduleTrackClips(
     }
   }
 
-  // Output fader & pan
+  // Output fader & pan (post-fader sends match real-time SynQAudioEngine!)
   const fader = ctx.createGain();
   fader.gain.value = dbToGain(track.volumeDb);
   const panner = ctx.createStereoPanner();
@@ -151,7 +205,7 @@ function scheduleTrackClips(
   fader.connect(panner);
   panner.connect(destination);
 
-  // Send FX (only when processed)
+  // Post-fader Send FX (only when processed)
   if (applyChannelStrip) {
     const ch = track.channel;
     if (ch.reverbMix > 0.5) {
@@ -159,7 +213,7 @@ function scheduleTrackClips(
       rev.buffer = createStudioReverbImpulse(ctx, ch.reverbSize);
       const revGain = ctx.createGain();
       revGain.gain.value = (ch.reverbMix / 100) * 0.65;
-      currentNode.connect(rev);
+      fader.connect(rev);
       rev.connect(revGain);
       revGain.connect(panner);
     }
@@ -176,7 +230,7 @@ function scheduleTrackClips(
       const dMix = ctx.createGain();
       dMix.gain.value = (ch.delayMix / 100) * 0.55;
 
-      currentNode.connect(delay);
+      fader.connect(delay);
       delay.connect(dFilter);
       dFilter.connect(fb);
       fb.connect(delay);
@@ -185,15 +239,37 @@ function scheduleTrackClips(
     }
   }
 
-  // Cache tuned clip buffers within this export call
   for (const clip of activeClips) {
     const rawBuf = buffers.get(clip.bufferId);
     if (!rawBuf) continue;
 
-    const processedBuf =
-      applyAutotune && track.kind === 'vocal' && track.autoTune.enabled
-        ? processBufferWithAutotune(rawBuf, track.autoTune)
-        : rawBuf;
+    // Cache gate + autotune buffers so Mixdown reuses Tuned Vocal stems (2x faster export!)
+    let processedBuf = rawBuf;
+    const needsGate = applyChannelStrip && track.kind === 'vocal' && (track.channel.gateThresholdDb ?? -72) > -71.5;
+    const needsTune = applyAutotune && track.kind === 'vocal' && track.autoTune.enabled;
+
+    if (needsGate || needsTune) {
+      const cacheKey = [
+        clip.bufferId,
+        needsGate ? `g${track.channel.gateThresholdDb}` : 'g0',
+        needsTune
+          ? `t${track.autoTune.retuneSpeedMs}_${track.autoTune.humanize}_${track.autoTune.mix}_${track.autoTune.transposeSemitones ?? 0}_${track.autoTune.enabledNotes.map((b) => (b ? 1 : 0)).join('')}`
+          : 't0',
+      ].join('|');
+
+      const cached = processedCache.get(cacheKey);
+      if (cached) {
+        processedBuf = cached;
+      } else {
+        if (needsGate) {
+          processedBuf = applyNoiseGateInPlace(processedBuf, track.channel.gateThresholdDb);
+        }
+        if (needsTune) {
+          processedBuf = await processBufferWithAutotuneAsync(processedBuf, track.autoTune);
+        }
+        processedCache.set(cacheKey, processedBuf);
+      }
+    }
 
     const src = ctx.createBufferSource();
     src.buffer = processedBuf;
@@ -212,19 +288,20 @@ function scheduleTrackClips(
 
     if (maxPlayable <= 0.001 || bufferOffset >= processedBuf.duration) continue;
 
-    // Fade in / out envelopes
     const fadeIn = Math.min(clip.fadeIn, maxPlayable * 0.45);
     const fadeOut = Math.min(clip.fadeOut, maxPlayable * 0.45);
 
     if (fadeIn > 0.002 && clipTrimFront < fadeIn) {
-      clipGain.gain.setValueAtTime(0.0001, when);
-      clipGain.gain.linearRampToValueAtTime(baseGain, when + (fadeIn - clipTrimFront));
+      const remainingFadeIn = Math.max(0.001, fadeIn - clipTrimFront);
+      const startLevel = Math.max(0.0001, (clipTrimFront / fadeIn) * baseGain);
+      clipGain.gain.setValueAtTime(startLevel, when);
+      clipGain.gain.linearRampToValueAtTime(baseGain, when + remainingFadeIn);
     } else {
       clipGain.gain.setValueAtTime(baseGain, when);
     }
 
     if (fadeOut > 0.002) {
-      const fadeStart = Math.max(when + fadeIn, when + maxPlayable - fadeOut);
+      const fadeStart = Math.max(when + 0.001, Math.min(when + maxPlayable - 0.001, when + maxPlayable - fadeOut));
       clipGain.gain.setValueAtTime(baseGain, fadeStart);
       clipGain.gain.linearRampToValueAtTime(0.0001, when + maxPlayable);
     }
@@ -257,6 +334,7 @@ export async function renderStudioStems(
   const sampleRate = options.sampleRate || project.sampleRate || 48000;
   const numFrames = Math.ceil(durationSec * sampleRate);
   const prefix = sanitizeFileName(project.name);
+  const processedCache = new Map<string, AudioBuffer>();
 
   type Task = {
     label: string;
@@ -287,7 +365,19 @@ export async function renderStudioStems(
         category: 'instrumental',
         render: async () => {
           const ctx = new OfflineAudioContext(2, numFrames, sampleRate);
-          scheduleTrackClips(ctx, track, buffers, rangeStart, rangeEnd, ctx.destination, false, false, project.bpm);
+          const stemTrack: StudioTrack = { ...track, volumeDb: 0, pan: 0 };
+          await scheduleTrackClips(
+            ctx,
+            stemTrack,
+            buffers,
+            processedCache,
+            rangeStart,
+            rangeEnd,
+            ctx.destination,
+            false,
+            false,
+            project.bpm
+          );
           return ctx.startRendering();
         },
       });
@@ -301,9 +391,19 @@ export async function renderStudioStems(
           category: 'raw',
           render: async () => {
             const ctx = new OfflineAudioContext(2, numFrames, sampleRate);
-            // Force raw unity gain so engineer receives pure untouched mic capture
             const rawTrack: StudioTrack = { ...track, volumeDb: 0, pan: 0 };
-            scheduleTrackClips(ctx, rawTrack, buffers, rangeStart, rangeEnd, ctx.destination, false, false, project.bpm);
+            await scheduleTrackClips(
+              ctx,
+              rawTrack,
+              buffers,
+              processedCache,
+              rangeStart,
+              rangeEnd,
+              ctx.destination,
+              false,
+              false,
+              project.bpm
+            );
             return ctx.startRendering();
           },
         });
@@ -316,9 +416,19 @@ export async function renderStudioStems(
           category: 'tuned',
           render: async () => {
             const ctx = new OfflineAudioContext(2, numFrames, sampleRate);
-            // Export stems at unity or track volume? Unity for tuned stems if normalized, or track fader level
             const tunedTrack: StudioTrack = { ...track, volumeDb: 0, pan: track.pan };
-            scheduleTrackClips(ctx, tunedTrack, buffers, rangeStart, rangeEnd, ctx.destination, true, true, project.bpm);
+            await scheduleTrackClips(
+              ctx,
+              tunedTrack,
+              buffers,
+              processedCache,
+              rangeStart,
+              rangeEnd,
+              ctx.destination,
+              true,
+              true,
+              project.bpm
+            );
             return ctx.startRendering();
           },
         });
@@ -334,17 +444,22 @@ export async function renderStudioStems(
       isMixdown: true,
       render: async () => {
         const ctx = new OfflineAudioContext(2, numFrames, sampleRate);
+        const masterBus = ctx.createGain();
+        masterBus.gain.value = dbToGain(project.masterVolumeDb ?? 0);
+        masterBus.connect(ctx.destination);
+
         const anySolo = project.tracks.some((t) => t.solo);
         for (const track of project.tracks) {
           if (track.muted) continue;
           if (anySolo && !track.solo) continue;
-          scheduleTrackClips(
+          await scheduleTrackClips(
             ctx,
             track,
             buffers,
+            processedCache,
             rangeStart,
             rangeEnd,
-            ctx.destination,
+            masterBus,
             track.kind === 'vocal',
             track.kind === 'vocal',
             project.bpm
@@ -359,8 +474,7 @@ export async function renderStudioStems(
   for (let i = 0; i < tasks.length; i++) {
     const task = tasks[i];
     onProgress?.(`Rendering ${task.label}…`, i / Math.max(1, tasks.length));
-    // Yield to browser paint loop
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 15));
 
     const rendered = await task.render();
 
@@ -398,8 +512,9 @@ export async function bundleStemsAsZip(
   projectName: string,
   stems: ExportedStemResult[]
 ): Promise<{ blob: Blob; filename: string }> {
+  const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
-  const folderName = `${sanitizeFileName(projectName)}_Stems`;
+  const folderName = `${sanitizeFileName(projectName)}_SynQ_Stems`;
   const folder = zip.folder(folderName) ?? zip;
   for (const stem of stems) {
     folder.file(stem.filename, stem.blob);

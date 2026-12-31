@@ -1,12 +1,13 @@
 {
-  "name": "astra-studio-lista",
+  "name": "synq-studio",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test": "node --test tests/dsp.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

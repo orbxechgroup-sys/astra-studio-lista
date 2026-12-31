@@ -1,8 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
   FolderArchive,
+  Pause,
+  Play,
   X,
 } from 'lucide-react';
 import type {
@@ -55,6 +57,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [results, setResults] = useState<ExportedStemResult[]>([]);
   const [error, setError] = useState('');
   const [zipping, setZipping] = useState(false);
+  const [previewFilename, setPreviewFilename] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Clean up object URLs & preview audio on unmount or re-render
+  useEffect(() => {
+    return () => {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+        previewAudioRef.current = null;
+      }
+      for (const r of results) {
+        URL.revokeObjectURL(r.url);
+      }
+    };
+  }, [results]);
 
   const projectDur = getProjectDuration(project);
   const hasLoopRange = project.loop.end > project.loop.start + 0.25;
@@ -65,7 +82,29 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     );
   };
 
+  const stopPreview = () => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+    }
+    setPreviewFilename(null);
+  };
+
+  const togglePreview = (stem: ExportedStemResult) => {
+    if (previewFilename === stem.filename) {
+      stopPreview();
+      return;
+    }
+    stopPreview();
+    const audio = new Audio(stem.url);
+    audio.onended = () => setPreviewFilename(null);
+    previewAudioRef.current = audio;
+    setPreviewFilename(stem.filename);
+    audio.play().catch(() => setPreviewFilename(null));
+  };
+
   const handleRender = async () => {
+    stopPreview();
     setError('');
     setResults([]);
     setRendering(true);
@@ -134,7 +173,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </h3>
           <button
             className="circle-icon-btn sm"
-            onClick={onClose}
+            onClick={() => {
+              stopPreview();
+              onClose();
+            }}
             disabled={rendering}
             aria-label="Close export modal"
           >
@@ -237,7 +279,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <label className="check-row">
                     <div>
                       <strong style={{ fontSize: 12.5, display: 'block' }}>Tuned (Auto-Tune + Chain) Vocal Stems</strong>
-                      <span style={{ fontSize: 11, color: '#8c939f' }}>Offline TD-PSOLA pitch correction & channel EQ/comp/FX baked in</span>
+                      <span style={{ fontSize: 11, color: '#8c939f' }}>Offline TD-PSOLA pitch correction, noise gate & EQ/comp/FX baked in</span>
                     </div>
                     <input
                       type="checkbox"
@@ -248,7 +290,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <label className="check-row">
                     <div>
                       <strong style={{ fontSize: 12.5, display: 'block' }}>Instrumental Stem</strong>
-                      <span style={{ fontSize: 11, color: '#8c939f' }}>Time-aligned from bar 1 beat 1</span>
+                      <span style={{ fontSize: 11, color: '#8c939f' }}>Unity gain, time-aligned from bar 1 beat 1</span>
                     </div>
                     <input
                       type="checkbox"
@@ -259,7 +301,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   <label className="check-row">
                     <div>
                       <strong style={{ fontSize: 12.5, display: 'block' }}>Full Stereo Mixdown</strong>
-                      <span style={{ fontSize: 11, color: '#8c939f' }}>Instrumental + all unmuted vocal tracks</span>
+                      <span style={{ fontSize: 11, color: '#8c939f' }}>Instrumental + all unmuted vocal tracks through Master fader</span>
                     </div>
                     <input
                       type="checkbox"
@@ -336,20 +378,33 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <CheckCircle2 size={18} />
                 <span>{results.length} lossless WAV file{results.length === 1 ? '' : 's'} ready</span>
               </div>
-              {results.map((stem) => (
-                <div key={stem.filename} className="stem-row">
-                  <div className="stem-row-meta">
-                    <strong>{stem.filename}</strong>
-                    <span>
-                      {stem.bitDepth}-bit · {(stem.sampleRate / 1000).toFixed(1)}kHz · Peak {formatDb(stem.peakDb)} · {formatBytes(stem.sizeBytes)}
-                    </span>
+              {results.map((stem) => {
+                const isPreviewing = previewFilename === stem.filename;
+                return (
+                  <div key={stem.filename} className="stem-row">
+                    <div className="stem-row-meta">
+                      <strong>{stem.filename}</strong>
+                      <span>
+                        {stem.bitDepth}-bit · {(stem.sampleRate / 1000).toFixed(1)}kHz · Peak {formatDb(stem.peakDb)} · RMS {formatDb(stem.rmsDb)} · {formatBytes(stem.sizeBytes)}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      <button
+                        className="circle-icon-btn sm"
+                        style={{ width: 30, height: 30, minWidth: 30 }}
+                        onClick={() => togglePreview(stem)}
+                        title={isPreviewing ? 'Stop preview' : 'Audition exported WAV'}
+                      >
+                        {isPreviewing ? <Pause size={12} fill="currentColor" /> : <Play size={12} fill="currentColor" style={{ marginLeft: 1 }} />}
+                      </button>
+                      <button className="btn-pill" style={{ height: 30 }} onClick={() => downloadOne(stem)}>
+                        <Download size={13} />
+                        WAV
+                      </button>
+                    </div>
                   </div>
-                  <button className="btn-pill" style={{ height: 30 }} onClick={() => downloadOne(stem)}>
-                    <Download size={13} />
-                    WAV
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -371,7 +426,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </>
           ) : (
             <>
-              <button className="btn-pill" onClick={() => setResults([])}>
+              <button
+                className="btn-pill"
+                onClick={() => {
+                  stopPreview();
+                  setResults([]);
+                }}
+              >
                 Back to Options
               </button>
               <button className="btn-ink" onClick={downloadAllZip} disabled={zipping}>

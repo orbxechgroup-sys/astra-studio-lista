@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Power, Sparkles } from 'lucide-react';
+import { Headphones, Power, RotateCcw, Sparkles, Wand2 } from 'lucide-react';
 import type { AutoTuneSettings, PitchTelemetry, ScaleId, StudioTrack } from '../types/studio';
 import {
   NOTE_NAMES,
@@ -12,39 +12,56 @@ interface AutoTuneWheelViewProps {
   track: StudioTrack | null;
   vocalTracks: StudioTrack[];
   telemetry: PitchTelemetry | null;
+  hasInstrumentalAudio: boolean;
   onSelectTrack: (trackId: string) => void;
+  onUpdateTrack: (trackId: string, patch: Partial<StudioTrack>) => void;
   onUpdateAutoTune: (trackId: string, patch: Partial<AutoTuneSettings>) => void;
   onApplyKeyToAll: (keyRoot: number, scale: ScaleId, enabledNotes: boolean[]) => void;
+  onAutoDetectKey: () => void;
 }
 
-// Start wheel at A on top (12 o'clock) just like Image 1 right screen!
+// Start wheel at A on top (12 o'clock)
 const WHEEL_ORDER = [9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8];
 
 export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
   track,
   vocalTracks,
   telemetry,
+  hasInstrumentalAudio,
   onSelectTrack,
+  onUpdateTrack,
   onUpdateAutoTune,
   onApplyKeyToAll,
+  onAutoDetectKey,
 }) => {
   const traceCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const historyRef = useRef<Array<{ raw: number; target: number; voiced: boolean }>>([]);
+  const lastTrackIdRef = useRef<string | null>(null);
 
   const activeVocal = track?.kind === 'vocal' ? track : vocalTracks[0] ?? null;
   const at = activeVocal?.autoTune;
+  const trackTelemetry =
+    telemetry && activeVocal && telemetry.trackId === activeVocal.id ? telemetry : null;
+
+  // Clear pitch trace contour whenever switching vocal tracks
+  useEffect(() => {
+    if (activeVocal?.id !== lastTrackIdRef.current) {
+      historyRef.current = [];
+      lastTrackIdRef.current = activeVocal?.id ?? null;
+    }
+  }, [activeVocal?.id]);
 
   useEffect(() => {
-    if (!telemetry) return;
+    if (!trackTelemetry) return;
     historyRef.current.push({
-      raw: telemetry.detectedMidi,
-      target: telemetry.targetMidi,
-      voiced: telemetry.voiced,
+      raw: trackTelemetry.detectedMidi,
+      target: trackTelemetry.targetMidi,
+      voiced: trackTelemetry.voiced,
     });
     if (historyRef.current.length > 140) {
       historyRef.current.shift();
     }
-  }, [telemetry]);
+  }, [trackTelemetry]);
 
   useEffect(() => {
     let raf = 0;
@@ -64,10 +81,13 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
           ctx.clearRect(0, 0, w, h);
 
           const hist = historyRef.current;
-          const midBase =
-            hist.length > 0 && hist[hist.length - 1].voiced
-              ? Math.round(hist[hist.length - 1].target)
-              : 60;
+          let midBase = 60;
+          for (let i = hist.length - 1; i >= 0; i--) {
+            if (hist[i].voiced) {
+              midBase = Math.round(hist[i].target);
+              break;
+            }
+          }
           const minMidi = midBase - 7;
           const maxMidi = midBase + 7;
           const toY = (m: number) => h - ((m - minMidi) / (maxMidi - minMidi)) * h;
@@ -77,7 +97,7 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
             const pc = ((m % 12) + 12) % 12;
             const inScale = at?.enabledNotes[pc];
             const y = toY(m);
-            ctx.strokeStyle = inScale ? 'rgba(17, 19, 21, 0.08)' : 'rgba(17, 19, 21, 0.03)';
+            ctx.strokeStyle = inScale ? 'rgba(17, 19, 21, 0.085)' : 'rgba(17, 19, 21, 0.03)';
             ctx.beginPath();
             ctx.moveTo(0, y);
             ctx.lineTo(w, y);
@@ -148,11 +168,15 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
     );
   }
 
-  const voiced = Boolean(telemetry?.voiced && telemetry.detectedHz > 0);
-  const targetInfo = voiced ? midiToNoteInfo(telemetry!.targetMidi) : null;
-  const activePc = voiced ? ((Math.round(telemetry!.targetMidi) % 12) + 12) % 12 : -1;
-  const cents = voiced ? Math.max(-50, Math.min(50, telemetry!.centsOff)) : 0;
-  const rmsEnergy = voiced ? Math.min(1, (telemetry?.rms ?? 0) * 6) : 0.08;
+  const voiced = Boolean(trackTelemetry?.voiced && trackTelemetry.detectedHz > 0);
+  const targetInfo = voiced ? midiToNoteInfo(trackTelemetry!.targetMidi) : null;
+  const activePc = voiced ? ((Math.round(trackTelemetry!.targetMidi) % 12) + 12) % 12 : -1;
+  const cents = voiced ? Math.max(-50, Math.min(50, trackTelemetry!.centsOff)) : 0;
+  const rmsEnergy = voiced ? Math.min(1, (trackTelemetry?.rms ?? 0) * 6) : 0.08;
+  const transpose = Math.round(at.transposeSemitones ?? 0);
+
+  const expectedMask = buildScaleMask(at.keyRoot, at.scale);
+  const isCustomScale = expectedMask.some((v, i) => v !== at.enabledNotes[i]);
 
   const toggleNoteMask = (pc: number) => {
     const next = [...at.enabledNotes];
@@ -176,7 +200,7 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
 
   return (
     <div className="autotune-stage">
-      {/* Left: Circular Pitch Wheel (matching Image 1 right screen!) */}
+      {/* Left: Circular Pitch Wheel */}
       <div className="wheel-card">
         <div className="wheel-top-pills">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -207,16 +231,45 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
                 </option>
               ))}
             </select>
+
+            {hasInstrumentalAudio && (
+              <button
+                className="btn-pill"
+                style={{ height: 32, padding: '0 12px', fontSize: 11.5 }}
+                onClick={onAutoDetectKey}
+                title="Analyze instrumental audio and detect musical key & scale"
+              >
+                <Wand2 size={13} color="#ea582b" />
+                Detect Key
+              </button>
+            )}
           </div>
 
-          <button
-            className={at.enabled ? 'btn-coral' : 'btn-pill'}
-            style={{ height: 32, padding: '0 14px' }}
-            onClick={() => onUpdateAutoTune(activeVocal.id, { enabled: !at.enabled })}
-          >
-            <Power size={13} />
-            {at.enabled ? 'Auto-Tune ON' : 'Bypassed'}
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              className={activeVocal.monitor && activeVocal.armed ? 'btn-pill active' : 'btn-pill'}
+              style={{ height: 32, padding: '0 12px', fontSize: 11.5 }}
+              onClick={() =>
+                onUpdateTrack(activeVocal.id, {
+                  armed: true,
+                  monitor: !(activeVocal.monitor && activeVocal.armed),
+                })
+              }
+              title="Hear live Auto-Tune through headphones"
+            >
+              <Headphones size={13} />
+              {activeVocal.monitor && activeVocal.armed ? 'Monitor ON' : 'Live Monitor'}
+            </button>
+
+            <button
+              className={at.enabled ? 'btn-coral' : 'btn-pill'}
+              style={{ height: 32, padding: '0 14px' }}
+              onClick={() => onUpdateAutoTune(activeVocal.id, { enabled: !at.enabled })}
+            >
+              <Power size={13} />
+              {at.enabled ? 'Auto-Tune ON' : 'Bypassed'}
+            </button>
+          </div>
         </div>
 
         {/* 12-Note Circular Wheel */}
@@ -269,9 +322,11 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
             </div>
             <div className="orb-cents">
               {voiced
-                ? `${cents >= 0 ? '+' : ''}${Math.round(cents)}¢ · ${Math.round(telemetry!.detectedHz)}Hz`
+                ? `${cents >= 0 ? '+' : ''}${Math.round(cents)}¢ · ${Math.round(trackTelemetry!.detectedHz)}Hz`
                 : at.enabled
-                  ? 'Listening…'
+                  ? activeVocal.monitor
+                    ? 'Sing into mic…'
+                    : 'Listening…'
                   : 'Bypassed'}
             </div>
           </div>
@@ -279,8 +334,22 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
           <span style={{ fontSize: 11.5, color: '#8c939f' }}>
-            Tap notes on the ring to lock or unlock pitches in the scale.
+            {activeVocal.monitor && activeVocal.armed
+              ? 'Live monitoring active — wear headphones to avoid feedback.'
+              : 'Tap notes on the ring to lock or unlock pitches in the scale.'}
           </span>
+          {isCustomScale && (
+            <button
+              className="btn-pill"
+              style={{ height: 28, fontSize: 11 }}
+              onClick={() =>
+                onUpdateAutoTune(activeVocal.id, { enabledNotes: buildScaleMask(at.keyRoot, at.scale) })
+              }
+            >
+              <RotateCcw size={11} />
+              Reset Scale
+            </button>
+          )}
           <button
             className="btn-pill"
             style={{ height: 28, fontSize: 11 }}
@@ -291,18 +360,14 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
         </div>
       </div>
 
-      {/* Right: Key Root Selector, Live Pitch Trace, Retune / Humanize / Mix */}
+      {/* Right: Key Root Selector, Live Pitch Trace, Retune / Humanize / Mix / Transpose */}
       <div className="autotune-controls-card">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span className="field-label">Root Key</span>
             <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: '#5d6470' }}>
               {NOTE_NAMES[at.keyRoot]} {SCALE_DEFINITIONS[at.scale].label}
-              {(() => {
-                const expected = buildScaleMask(at.keyRoot, at.scale);
-                const isCustom = expected.some((v, i) => v !== at.enabledNotes[i]);
-                return isCustom ? ' (Custom)' : '';
-              })()}
+              {isCustomScale ? ' (Custom)' : ''}
             </span>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 5 }}>
@@ -398,6 +463,28 @@ export const AutoTuneWheelView: React.FC<AutoTuneWheelViewProps> = ({
               onChange={(e) =>
                 onUpdateAutoTune(activeVocal.id, { mix: Number(e.target.value) })
               }
+            />
+          </div>
+
+          <div className="param-group">
+            <div className="param-label-row">
+              <span>Transpose (Formant-Safe Range)</span>
+              <span>
+                {transpose === 0 ? '0 st' : `${transpose > 0 ? '+' : ''}${transpose} st`}
+              </span>
+            </div>
+            <input
+              type="range"
+              className="cer-slider"
+              min={-12}
+              max={12}
+              step={1}
+              value={transpose}
+              onChange={(e) =>
+                onUpdateAutoTune(activeVocal.id, { transposeSemitones: Number(e.target.value) })
+              }
+              onDoubleClick={() => onUpdateAutoTune(activeVocal.id, { transposeSemitones: 0 })}
+              title="Double-click to reset to 0"
             />
           </div>
         </div>

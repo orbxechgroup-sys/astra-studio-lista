@@ -11,10 +11,12 @@ import { generateId } from './defaults';
 import { saveAudioBufferToDb } from '../storage/sessionDb';
 import autotuneWorkletCode from './worklets/autotune-processor.js?raw';
 import recorderWorkletCode from './worklets/recorder-processor.js?raw';
+import gateWorkletCode from './worklets/gate-processor.js?raw';
 
 interface TrackGraph {
   input: GainNode;
   trim: GainNode;
+  gate: AudioWorkletNode | null;
   highPass: BiquadFilterNode;
   eqLow: BiquadFilterNode;
   eqMid: BiquadFilterNode;
@@ -34,6 +36,7 @@ interface TrackGraph {
   panner: StereoPannerNode;
   analyser: AnalyserNode;
   lastReverbSize: number;
+  lastScaleKey: string;
   clippedAt: number;
 }
 
@@ -48,9 +51,10 @@ export interface LiveRecordingState {
   startTime: number;
   currentDuration: number;
   livePeaks: number[];
+  revision: number;
 }
 
-export class AstraAudioEngine {
+export class SynQAudioEngine {
   private ctx: AudioContext | null = null;
   private workletsLoaded = false;
   private masterGain: GainNode | null = null;
@@ -59,6 +63,7 @@ export class AstraAudioEngine {
   private masterAnalyserL: AnalyserNode | null = null;
   private masterAnalyserR: AnalyserNode | null = null;
   private masterClippedAt = 0;
+  private masterLimiterBypassed = false;
 
   private trackGraphs = new Map<string, TrackGraph>();
   private buffers = new Map<string, AudioBuffer>();
@@ -88,6 +93,8 @@ export class AstraAudioEngine {
   private peakAccumCount = 0;
   private samplesPerPeak = 1024;
   private recSampleRate = 48000;
+  private lastLiveEmitMs = 0;
+  private liveRecRevision = 0;
 
   // Transport state
   private isPlayingFlag = false;
@@ -119,9 +126,25 @@ export class AstraAudioEngine {
     this.transportEndListener = fn;
   }
 
+  public getMeasuredLatencyMs(): number {
+    if (!this.ctx) return 0;
+    const base = typeof this.ctx.baseLatency === 'number' ? this.ctx.baseLatency : 0;
+    const out =
+      typeof (this.ctx as AudioContext & { outputLatency?: number }).outputLatency === 'number'
+        ? (this.ctx as AudioContext & { outputLatency?: number }).outputLatency ?? 0
+        : 0;
+    return Math.round((base + out) * 1000);
+  }
+
+  public resetMasterClip(): void {
+    this.masterClippedAt = 0;
+  }
+
   public async ensureContext(preferredSampleRate = 48000): Promise<AudioContext> {
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       try {
         this.ctx = new AudioCtx({
           sampleRate: preferredSampleRate,
@@ -134,7 +157,7 @@ export class AstraAudioEngine {
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = 1.0;
 
-      // Subtle master brickwall safety limiter
+      // Master brickwall safety limiter
       this.masterLimiter = this.ctx.createDynamicsCompressor();
       this.masterLimiter.threshold.value = -0.8;
       this.masterLimiter.knee.value = 0;
@@ -170,15 +193,20 @@ export class AstraAudioEngine {
         const recUrl = URL.createObjectURL(
           new Blob([recorderWorkletCode], { type: 'application/javascript' })
         );
+        const gateUrl = URL.createObjectURL(
+          new Blob([gateWorkletCode], { type: 'application/javascript' })
+        );
         await Promise.all([
           this.ctx.audioWorklet.addModule(atUrl),
           this.ctx.audioWorklet.addModule(recUrl),
+          this.ctx.audioWorklet.addModule(gateUrl),
         ]);
         URL.revokeObjectURL(atUrl);
         URL.revokeObjectURL(recUrl);
+        URL.revokeObjectURL(gateUrl);
         this.workletsLoaded = true;
       } catch (err) {
-        console.warn('Astra Studio: AudioWorklet failed to load, continuing with fallback', err);
+        console.warn('SynQ: AudioWorklet failed to load, continuing with fallback', err);
       }
     }
 
@@ -266,7 +294,7 @@ export class AstraAudioEngine {
 
     if (this.workletsLoaded && ctx.audioWorklet) {
       try {
-        this.recorderNode = new AudioWorkletNode(ctx, 'astra-recorder-processor', {
+        this.recorderNode = new AudioWorkletNode(ctx, 'synq-recorder-processor', {
           numberOfInputs: 1,
           numberOfOutputs: 1,
           outputChannelCount: [1],
@@ -280,7 +308,7 @@ export class AstraAudioEngine {
         this.micSource.connect(this.recorderNode);
         this.recorderNode.connect(this.recorderSilentSink);
       } catch (err) {
-        console.warn('Astra Studio: falling back to ScriptProcessor recorder', err);
+        console.warn('SynQ: falling back to ScriptProcessor recorder', err);
         this.setupScriptFallback(ctx);
       }
     } else {
@@ -307,6 +335,7 @@ export class AstraAudioEngine {
 
   public releaseMicrophone(): void {
     if (this.recorderNode) {
+      this.recorderNode.port.close();
       this.recorderNode.disconnect();
       this.recorderNode = null;
     }
@@ -363,12 +392,17 @@ export class AstraAudioEngine {
       }
     }
 
-    if (this.recTrackId && this.liveRecListener) {
+    // Throttle React state updates to ~30 fps instead of 375 Hz render quanta!
+    const now = performance.now();
+    if (this.recTrackId && this.liveRecListener && now - this.lastLiveEmitMs >= 33) {
+      this.lastLiveEmitMs = now;
+      this.liveRecRevision++;
       this.liveRecListener({
         trackId: this.recTrackId,
         startTime: this.recStartTime,
         currentDuration: this.recTotalSamples / this.recSampleRate,
         livePeaks: this.livePeaks,
+        revision: this.liveRecRevision,
       });
     }
   }
@@ -376,6 +410,18 @@ export class AstraAudioEngine {
   public syncProject(project: StudioProject): void {
     this.currentProject = project;
     if (!this.ctx || !this.masterGain) return;
+
+    const now = this.ctx.currentTime;
+
+    // Master bus fader & limiter toggle
+    const masterDb = project.masterVolumeDb ?? 0;
+    this.masterGain.gain.setTargetAtTime(dbToGain(masterDb), now, 0.015);
+    const limiterOn = project.masterLimiterEnabled !== false;
+    if (this.masterLimiter && this.masterLimiterBypassed !== !limiterOn) {
+      this.masterLimiterBypassed = !limiterOn;
+      this.masterLimiter.threshold.setTargetAtTime(limiterOn ? -0.8 : 0, now, 0.02);
+      this.masterLimiter.ratio.setTargetAtTime(limiterOn ? 20 : 1, now, 0.02);
+    }
 
     const existingIds = new Set(this.trackGraphs.keys());
     const anySolo = project.tracks.some((t) => t.solo);
@@ -390,14 +436,11 @@ export class AstraAudioEngine {
       this.applyTrackParams(graph, track, project.bpm, anySolo);
     }
 
-    // Cleanup removed tracks
+    // Cleanly disconnect all removed track nodes
     for (const removedId of existingIds) {
       const g = this.trackGraphs.get(removedId);
       if (g) {
-        g.input.disconnect();
-        g.fader.disconnect();
-        g.panner.disconnect();
-        g.analyser.disconnect();
+        this.disposeTrackGraph(g);
         this.trackGraphs.delete(removedId);
       }
     }
@@ -405,10 +448,55 @@ export class AstraAudioEngine {
     this.updateMonitorRouting();
   }
 
+  private disposeTrackGraph(g: TrackGraph): void {
+    try {
+      g.input.disconnect();
+      g.trim.disconnect();
+      g.gate?.disconnect();
+      g.highPass.disconnect();
+      g.eqLow.disconnect();
+      g.eqMid.disconnect();
+      g.eqHigh.disconnect();
+      g.compressor.disconnect();
+      g.compMakeup.disconnect();
+      if (g.autotune) {
+        g.autotune.port.close();
+        g.autotune.disconnect();
+      }
+      g.reverbSend.disconnect();
+      g.reverb.disconnect();
+      g.reverbReturn.disconnect();
+      g.delaySend.disconnect();
+      g.delay.disconnect();
+      g.delayFilter.disconnect();
+      g.delayFeedback.disconnect();
+      g.delayReturn.disconnect();
+      g.fader.disconnect();
+      g.panner.disconnect();
+      g.analyser.disconnect();
+    } catch {
+      // ignore disconnect errors
+    }
+  }
+
   private createTrackGraph(track: StudioTrack): TrackGraph {
     const ctx = this.ctx!;
     const input = ctx.createGain();
     const trim = ctx.createGain();
+
+    let gate: AudioWorkletNode | null = null;
+    if (this.workletsLoaded && ctx.audioWorklet && track.kind === 'vocal') {
+      try {
+        gate = new AudioWorkletNode(ctx, 'synq-gate-processor', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+      } catch {
+        gate = null;
+      }
+    }
+
     const highPass = ctx.createBiquadFilter();
     highPass.type = 'highpass';
     highPass.Q.value = 0.707;
@@ -435,7 +523,7 @@ export class AstraAudioEngine {
     let autotune: AudioWorkletNode | null = null;
     if (this.workletsLoaded && ctx.audioWorklet && track.kind === 'vocal') {
       try {
-        autotune = new AudioWorkletNode(ctx, 'astra-autotune-processor', {
+        autotune = new AudioWorkletNode(ctx, 'synq-autotune-processor', {
           numberOfInputs: 1,
           numberOfOutputs: 1,
           outputChannelCount: [2],
@@ -459,7 +547,7 @@ export class AstraAudioEngine {
           }
         };
       } catch (err) {
-        console.warn('Astra Studio: autotune worklet node creation failed', err);
+        console.warn('SynQ: autotune worklet node creation failed', err);
       }
     }
 
@@ -483,9 +571,14 @@ export class AstraAudioEngine {
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
 
-    // Wire serial chain
+    // Wire serial chain: input -> trim -> [gate] -> highPass -> eq -> comp -> makeup -> [autotune] -> fader
     input.connect(trim);
-    trim.connect(highPass);
+    if (gate) {
+      trim.connect(gate);
+      gate.connect(highPass);
+    } else {
+      trim.connect(highPass);
+    }
     highPass.connect(eqLow);
     eqLow.connect(eqMid);
     eqMid.connect(eqHigh);
@@ -497,15 +590,16 @@ export class AstraAudioEngine {
       compMakeup.connect(autotune);
     }
 
+    // Post-fader routing ensures Mute / Solo / Fader-down silences FX tails cleanly too!
     postStrip.connect(fader);
+    fader.connect(panner);
 
-    // Parallel sends post-autotune
-    postStrip.connect(reverbSend);
+    fader.connect(reverbSend);
     reverbSend.connect(reverb);
     reverb.connect(reverbReturn);
     reverbReturn.connect(panner);
 
-    postStrip.connect(delaySend);
+    fader.connect(delaySend);
     delaySend.connect(delay);
     delay.connect(delayFilter);
     delayFilter.connect(delayFeedback);
@@ -513,13 +607,13 @@ export class AstraAudioEngine {
     delayFilter.connect(delayReturn);
     delayReturn.connect(panner);
 
-    fader.connect(panner);
     panner.connect(analyser);
     analyser.connect(this.masterGain!);
 
     return {
       input,
       trim,
+      gate,
       highPass,
       eqLow,
       eqMid,
@@ -539,6 +633,7 @@ export class AstraAudioEngine {
       panner,
       analyser,
       lastReverbSize: track.channel.reverbSize,
+      lastScaleKey: '',
       clippedAt: 0,
     };
   }
@@ -553,6 +648,10 @@ export class AstraAudioEngine {
     const ch = track.channel;
 
     g.trim.gain.setTargetAtTime(dbToGain(ch.inputGainDb), now, 0.015);
+    if (g.gate) {
+      const gateParams = g.gate.parameters as unknown as Map<string, AudioParam>;
+      gateParams.get('thresholdDb')?.setValueAtTime(ch.gateThresholdDb ?? -72, now);
+    }
     g.highPass.frequency.setTargetAtTime(ch.highPassEnabled ? ch.highPassHz : 10, now, 0.02);
     g.eqLow.gain.setTargetAtTime(ch.eqLowDb, now, 0.02);
     g.eqMid.gain.setTargetAtTime(ch.eqMidDb, now, 0.02);
@@ -576,10 +675,17 @@ export class AstraAudioEngine {
       params.get('retuneSpeedMs')?.setValueAtTime(at.retuneSpeedMs, now);
       params.get('humanize')?.setValueAtTime(at.humanize, now);
       params.get('mix')?.setValueAtTime(at.mix, now);
-      g.autotune.port.postMessage({
-        type: 'scale',
-        enabledNotes: at.enabledNotes,
-      });
+      params.get('transpose')?.setValueAtTime(at.transposeSemitones ?? 0, now);
+
+      // Only post scale mask when it actually changes
+      const scaleKey = at.enabledNotes.map((b) => (b ? '1' : '0')).join('');
+      if (scaleKey !== g.lastScaleKey) {
+        g.lastScaleKey = scaleKey;
+        g.autotune.port.postMessage({
+          type: 'scale',
+          enabledNotes: at.enabledNotes,
+        });
+      }
     }
 
     if (Math.abs(ch.reverbSize - g.lastReverbSize) >= 8 && this.ctx) {
@@ -640,6 +746,18 @@ export class AstraAudioEngine {
       return wrapped;
     }
     return raw;
+  }
+
+  public getSongEndTime(): number {
+    if (!this.currentProject) return 0;
+    let maxEnd = 0;
+    for (const t of this.currentProject.tracks) {
+      for (const c of t.clips) {
+        const end = c.startTime + c.duration;
+        if (end > maxEnd) maxEnd = end;
+      }
+    }
+    return maxEnd;
   }
 
   public isPlaying(): boolean {
@@ -763,14 +881,27 @@ export class AstraAudioEngine {
     const ctx = await this.ensureContext();
     this.countInAbort = false;
     const totalBeats = bars * numerator;
-    const beatMs = (60 / bpm) * 1000;
+    const beatSec = 60 / bpm;
+    const beatMs = beatSec * 1000;
+    const startAudioTime = ctx.currentTime + 0.03;
 
     for (let i = 0; i < totalBeats; i++) {
       if (this.countInAbort) return false;
       const isDownbeat = i % numerator === 0;
-      this.triggerClick(ctx, ctx.currentTime + 0.01, isDownbeat);
+      const beatTime = startAudioTime + i * beatSec;
+      this.triggerClick(ctx, Math.max(ctx.currentTime + 0.005, beatTime), isDownbeat);
       onBeat?.(totalBeats - i);
-      await new Promise((r) => setTimeout(r, beatMs));
+
+      const waitMs = Math.max(0, (startAudioTime + (i + 1) * beatSec - ctx.currentTime) * 1000);
+      await new Promise<void>((resolve) => {
+        const endAt = performance.now() + Math.min(waitMs, beatMs + 40);
+        const timer = window.setInterval(() => {
+          if (this.countInAbort || performance.now() >= endAt) {
+            window.clearInterval(timer);
+            resolve();
+          }
+        }, 25);
+      });
     }
     onBeat?.(0);
     return !this.countInAbort;
@@ -792,6 +923,8 @@ export class AstraAudioEngine {
     this.livePeaks = [];
     this.peakAccumMax = 0;
     this.peakAccumCount = 0;
+    this.lastLiveEmitMs = 0;
+    this.liveRecRevision = 0;
     this.recTrackId = trackId;
     this.recStartTime = Math.max(0, fromTimeSec);
     this.recSampleRate = this.ctx!.sampleRate;
@@ -853,7 +986,7 @@ export class AstraAudioEngine {
     this.buffers.set(bufferId, buffer);
     await saveAudioBufferToDb(bufferId, buffer);
 
-    // Latency compensation shifts recorded clip slightly earlier so vocals sit dead on the beat
+    // Latency compensation shifts recorded clip earlier so vocals sit dead on the beat
     const compSec = Math.max(0, settings.latencyCompensationMs / 1000);
     const adjustedStart = Math.max(0, rawStart - compSec);
     const trimFront = Math.max(0, compSec - rawStart);
@@ -902,21 +1035,30 @@ export class AstraAudioEngine {
 
     this.metronomeTimer = window.setInterval(() => {
       if (!this.ctx || !this.currentProject || !this.isPlayingFlag) return;
-      if (!this.currentProject.metronomeEnabled) return;
 
-      const lookahead = 0.12;
-      const bSec = 60 / this.currentProject.bpm;
-      const num = this.currentProject.timeSignatureNumerator || 4;
+      if (this.currentProject.metronomeEnabled) {
+        const lookahead = 0.12;
+        const bSec = 60 / this.currentProject.bpm;
+        const num = this.currentProject.timeSignatureNumerator || 4;
 
-      while (this.nextBeatTime < this.ctx.currentTime + lookahead) {
-        const isDownbeat = this.nextBeatIndex % num === 0;
-        this.triggerClick(this.ctx, this.nextBeatTime, isDownbeat);
-        this.nextBeatIndex++;
-        this.nextBeatTime += bSec;
+        while (this.nextBeatTime < this.ctx.currentTime + lookahead) {
+          const isDownbeat = this.nextBeatIndex % num === 0;
+          this.triggerClick(this.ctx, this.nextBeatTime, isDownbeat);
+          this.nextBeatIndex++;
+          this.nextBeatTime += bSec;
+        }
       }
 
-      // Auto-stop if non-looping playback reaches far past content end
-      void this.transportEndListener;
+      // Auto-stop when non-looping playback reaches past the end of all audio clips
+      if (!this.isRecordingFlag && !this.currentProject.loop.enabled) {
+        const songEnd = this.getSongEndTime();
+        const cur = this.getCurrentTime();
+        if (songEnd > 0.25 && cur >= songEnd + 0.6) {
+          this.stop();
+          this.transportAnchorOffset = songEnd;
+          this.transportEndListener?.();
+        }
+      }
     }, 35);
   }
 
@@ -955,6 +1097,12 @@ export class AstraAudioEngine {
     };
   }
 
+  public getCompressorReduction(trackId: string): number {
+    const g = this.trackGraphs.get(trackId);
+    if (!g) return 0;
+    return Math.min(0, g.compressor.reduction);
+  }
+
   public getMasterMeter(): TrackMeterLevel {
     if (!this.masterAnalyserL || !this.masterAnalyserR) {
       return { peak: 0, rms: 0, peakL: 0, peakR: 0, clipped: false };
@@ -968,7 +1116,7 @@ export class AstraAudioEngine {
       rms: 0.5 * (l.rms + r.rms),
       peakL: l.peak,
       peakR: r.peak,
-      clipped: performance.now() - this.masterClippedAt < 2000,
+      clipped: this.masterClippedAt > 0 && performance.now() - this.masterClippedAt < 2000,
     };
   }
 
@@ -999,8 +1147,12 @@ export class AstraAudioEngine {
     const buffer = ctx.createBuffer(2, length, ctx.sampleRate);
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
+      let seed = 1337 + ch * 7919;
       for (let i = 0; i < length; i++) {
-        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, decay);
+        seed = (seed * 16807) % 2147483647;
+        const noise = seed / 1073741823.5 - 1;
+        const pre = i < ctx.sampleRate * 0.015 ? i / (ctx.sampleRate * 0.015) : 1;
+        data[i] = noise * Math.pow(1 - i / length, decay) * pre;
       }
     }
     return buffer;
@@ -1009,6 +1161,10 @@ export class AstraAudioEngine {
   public dispose(): void {
     this.stop();
     this.releaseMicrophone();
+    for (const g of this.trackGraphs.values()) {
+      this.disposeTrackGraph(g);
+    }
+    this.trackGraphs.clear();
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
@@ -1016,4 +1172,4 @@ export class AstraAudioEngine {
   }
 }
 
-export const studioAudio = new AstraAudioEngine();
+export const studioAudio = new SynQAudioEngine();

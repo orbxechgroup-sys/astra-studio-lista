@@ -1,5 +1,5 @@
 import type { WavBitDepth } from '../types/studio';
-import { gainToDb } from './pitchMath';
+import { gainToDb } from './pitchMath.ts';
 
 export interface BufferStats {
   peak: number;

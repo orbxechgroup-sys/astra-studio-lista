@@ -206,7 +206,7 @@ export const ProjectsLibraryView: React.FC<ProjectsLibraryViewProps> = ({
           <div className="library-brand">
             <div className="brand-disc" />
             <div>
-              <h1>Astra Studio Lista</h1>
+              <h1>SynQ</h1>
               <p>Vocal Recording Studio · Lossless Stems & Auto-Tune</p>
             </div>
           </div>
