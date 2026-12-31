@@ -94,7 +94,6 @@ export const MelodyneView: React.FC<MelodyneViewProps> = ({
   const [tool, setTool] = useState<MelodyneTool>('pitch');
   const [snapToScale, setSnapToScale] = useState(true);
   const [auditionOnDrag, setAuditionOnDrag] = useState(true);
-  const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [pxPerSec, setPxPerSec] = useState(140);
   const [rowHeight, setRowHeight] = useState(20);
   const [analyzing, setAnalyzing] = useState(false);
@@ -122,11 +121,18 @@ export const MelodyneView: React.FC<MelodyneViewProps> = ({
     latestNotes: MelodyneNote[] | null;
   } | null>(null);
 
-  // Sync macro sliders when switching clips
-  useEffect(() => {
-    setMacroCorrect(activeClip?.melodyne?.correctAmount ?? 100);
-    setSelectedNoteId(null);
-  }, [activeClip?.id]);
+  const [selectedNoteState, setSelectedNoteState] = useState<{ clipId: string | null; noteId: string | null }>({
+    clipId: null,
+    noteId: null,
+  });
+  const selectedNoteId =
+    selectedNoteState.clipId === (activeClip?.id ?? null) ? selectedNoteState.noteId : null;
+  const setSelectedNoteId = useCallback(
+    (noteId: string | null) => {
+      setSelectedNoteState({ clipId: activeClip?.id ?? null, noteId });
+    },
+    [activeClip?.id]
+  );
 
   // Imperative 60fps playhead inside Melodyne view — zero React re-renders!
   useEffect(() => {

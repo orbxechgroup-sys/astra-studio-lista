@@ -280,7 +280,7 @@ export function App() {
       studioAudio.setLiveRecordingListener(null);
       studioAudio.setTransportEndListener(null);
     };
-  }, []);
+  }, [setPlayheadSec]);
 
   // Warn before closing tab while recording or saving
   useEffect(() => {
@@ -585,7 +585,7 @@ export function App() {
     await studioAudio.ensureContext(proj.sampleRate);
     studioAudio.syncProject(proj);
     showToast('Ready — click Record to capture vocals');
-  }, [projects.length, settings, showToast]);
+  }, [projects.length, settings, showToast, setPlayheadSec]);
 
   // -------- Track & Clip CRUD --------
   const handleAddTrack = useCallback(
@@ -1669,14 +1669,10 @@ export function App() {
 
             <div className="tf-center">
               <span ref={timeCounterRef} className="tf-counter-main">
-                {formatTimeMs(playheadSecRef.current)}
+                00:00.000
               </span>
               <span ref={barsCounterRef} className="tf-counter-bars">
-                {formatBarsBeats(
-                  playheadSecRef.current,
-                  activeProject.bpm,
-                  activeProject.timeSignatureNumerator
-                )}
+                1.1.1
               </span>
               <button
                 className={`circle-icon-btn sm ${activeProject.loop.enabled ? 'ink' : ''}`}
