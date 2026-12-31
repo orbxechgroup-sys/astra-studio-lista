@@ -1,11 +1,12 @@
 {
-  "name": "SynQ — Vocal Recording Studio",
-  "short_name": "SynQ",
-  "description": "Multi-track vocal recording studio with real-time Auto-Tune, channel strip, noise gate, key detection, and lossless WAV stem export.",
+  "name": "Sonex — Vocal Recording Studio",
+  "short_name": "Sonex",
+  "description": "Zero-lag multi-track vocal recording studio with Melodyne pitch editing, real-time Auto-Tune, channel strip, noise gate, key detection, and lossless WAV stem export.",
   "start_url": "/",
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#f4f4f1",
-  "theme_color": "#111315",
+  "theme_color": "#f4f4f1",
   "icons": [
     {
       "src": "/favicon.svg",

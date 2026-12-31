@@ -138,9 +138,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <ArrowLeft size={17} />
           </button>
           <div>
-            <h1 style={{ margin: 0, fontSize: 22, letterSpacing: '-0.02em' }}>SynQ Settings</h1>
+            <h1 style={{ margin: 0, fontSize: 22, letterSpacing: '-0.02em' }}>Sonex Settings</h1>
             <p style={{ margin: 0, fontSize: 12.5, color: '#8c939f' }}>
-              All audio capture, Auto-Tune defaults, export fidelity, and local storage settings.
+              Audio capture, ultra-low-latency engine, Auto-Tune defaults, export fidelity, and local storage.
             </p>
           </div>
         </div>
@@ -484,7 +484,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="setting-row">
             <div className="setting-info">
               <strong>Restore Metadata Backup</strong>
-              <span>Import a previously exported SynQ JSON backup file</span>
+              <span>Import a previously exported Sonex JSON backup file</span>
             </div>
             <button className="btn-pill" onClick={() => importInputRef.current?.click()}>
               <Upload size={14} />
@@ -523,7 +523,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="modal-backdrop" onClick={() => setConfirmReset(false)}>
           <div className="modal-card narrow" onClick={(e) => e.stopPropagation()}>
             <div className="modal-head">
-              <h3>Reset all SynQ data?</h3>
+              <h3>Reset all Sonex data?</h3>
             </div>
             <div className="modal-body">
               <p style={{ margin: 0, color: '#5d6470' }}>

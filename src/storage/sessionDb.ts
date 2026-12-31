@@ -1,7 +1,8 @@
 import type { AppSettings, StudioFolder, StudioProject } from '../types/studio';
 
-const DB_NAME = 'synq-studio-db';
-const LEGACY_DB_NAME = 'astra-studio-lista-db';
+const DB_NAME = 'sonex-studio-db';
+const LEGACY_SYNQ_DB = 'synq-studio-db';
+const LEGACY_ASTRA_DB = 'astra-studio-lista-db';
 const DB_VERSION = 2;
 const STORE_PROJECTS = 'projects';
 const STORE_FOLDERS = 'folders';
@@ -17,6 +18,7 @@ export interface StoredAudioRecord {
   channels: Float32Array[];
 }
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
 let migrationPromise: Promise<void> | null = null;
 
 function openNamedDb(name: string): Promise<IDBDatabase> {
@@ -42,22 +44,70 @@ function openNamedDb(name: string): Promise<IDBDatabase> {
   });
 }
 
+async function copyLegacyDbIfPopulated(targetDb: IDBDatabase, sourceName: string): Promise<boolean> {
+  try {
+    const legacyDb = await openNamedDb(sourceName);
+    const [projects, folders, audio, settings] = await Promise.all([
+      new Promise<StudioProject[]>((res) => {
+        const r = legacyDb.transaction(STORE_PROJECTS, 'readonly').objectStore(STORE_PROJECTS).getAll();
+        r.onsuccess = () => res((r.result as StudioProject[]) ?? []);
+        r.onerror = () => res([]);
+      }),
+      new Promise<StudioFolder[]>((res) => {
+        const r = legacyDb.transaction(STORE_FOLDERS, 'readonly').objectStore(STORE_FOLDERS).getAll();
+        r.onsuccess = () => res((r.result as StudioFolder[]) ?? []);
+        r.onerror = () => res([]);
+      }),
+      new Promise<StoredAudioRecord[]>((res) => {
+        const r = legacyDb.transaction(STORE_AUDIO, 'readonly').objectStore(STORE_AUDIO).getAll();
+        r.onsuccess = () => res((r.result as StoredAudioRecord[]) ?? []);
+        r.onerror = () => res([]);
+      }),
+      new Promise<AppSettings | null>((res) => {
+        const r = legacyDb.transaction(STORE_SETTINGS, 'readonly').objectStore(STORE_SETTINGS).get(SETTINGS_KEY);
+        r.onsuccess = () => res((r.result as AppSettings) ?? null);
+        r.onerror = () => res(null);
+      }),
+    ]);
+    legacyDb.close();
+
+    if (projects.length === 0 && folders.length === 0 && audio.length === 0 && !settings) {
+      return false;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = targetDb.transaction(
+        [STORE_PROJECTS, STORE_FOLDERS, STORE_SETTINGS, STORE_AUDIO],
+        'readwrite'
+      );
+      for (const p of projects) tx.objectStore(STORE_PROJECTS).put(p);
+      for (const f of folders) tx.objectStore(STORE_FOLDERS).put(f);
+      for (const a of audio) tx.objectStore(STORE_AUDIO).put(a);
+      if (settings) tx.objectStore(STORE_SETTINGS).put(settings, SETTINGS_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Seamless one-time migration from the legacy Astra Studio Lista IndexedDB database
- * into `synq-studio-db` if the new DB is empty and the legacy DB has data.
+ * One-time migration from legacy SynQ or Astra Studio Lista IndexedDB databases
+ * into `sonex-studio-db` if `sonex-studio-db` is empty.
  */
 async function ensureMigrated(): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
   if (!migrationPromise) {
     migrationPromise = (async () => {
       try {
-        if (indexedDB.databases) {
-          const dbs = await indexedDB.databases();
-          const hasLegacy = dbs.some((d) => d.name === LEGACY_DB_NAME);
-          if (!hasLegacy) return;
-        } else {
-          return;
-        }
+        if (!indexedDB.databases) return;
+        const dbs = await indexedDB.databases();
+        const names = new Set(dbs.map((d) => d.name));
+        const hasSynq = names.has(LEGACY_SYNQ_DB);
+        const hasAstra = names.has(LEGACY_ASTRA_DB);
+        if (!hasSynq && !hasAstra) return;
 
         const targetDb = await openNamedDb(DB_NAME);
         const existingCount = await new Promise<number>((res) => {
@@ -70,185 +120,163 @@ async function ensureMigrated(): Promise<void> {
           return;
         }
 
-        const legacyDb = await openNamedDb(LEGACY_DB_NAME);
-        const [projects, folders, audio, settings] = await Promise.all([
-          new Promise<StudioProject[]>((res) => {
-            const r = legacyDb.transaction(STORE_PROJECTS, 'readonly').objectStore(STORE_PROJECTS).getAll();
-            r.onsuccess = () => res((r.result as StudioProject[]) ?? []);
-            r.onerror = () => res([]);
-          }),
-          new Promise<StudioFolder[]>((res) => {
-            const r = legacyDb.transaction(STORE_FOLDERS, 'readonly').objectStore(STORE_FOLDERS).getAll();
-            r.onsuccess = () => res((r.result as StudioFolder[]) ?? []);
-            r.onerror = () => res([]);
-          }),
-          new Promise<StoredAudioRecord[]>((res) => {
-            const r = legacyDb.transaction(STORE_AUDIO, 'readonly').objectStore(STORE_AUDIO).getAll();
-            r.onsuccess = () => res((r.result as StoredAudioRecord[]) ?? []);
-            r.onerror = () => res([]);
-          }),
-          new Promise<AppSettings | null>((res) => {
-            const r = legacyDb.transaction(STORE_SETTINGS, 'readonly').objectStore(STORE_SETTINGS).get(SETTINGS_KEY);
-            r.onsuccess = () => res((r.result as AppSettings) ?? null);
-            r.onerror = () => res(null);
-          }),
-        ]);
-        legacyDb.close();
-
-        if (projects.length > 0 || folders.length > 0 || audio.length > 0 || settings) {
-          await new Promise<void>((resolve, reject) => {
-            const tx = targetDb.transaction(
-              [STORE_PROJECTS, STORE_FOLDERS, STORE_SETTINGS, STORE_AUDIO],
-              'readwrite'
-            );
-            for (const p of projects) tx.objectStore(STORE_PROJECTS).put(p);
-            for (const f of folders) tx.objectStore(STORE_FOLDERS).put(f);
-            for (const a of audio) tx.objectStore(STORE_AUDIO).put(a);
-            if (settings) tx.objectStore(STORE_SETTINGS).put(settings, SETTINGS_KEY);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-          });
+        const migratedSynq = hasSynq ? await copyLegacyDbIfPopulated(targetDb, LEGACY_SYNQ_DB) : false;
+        if (!migratedSynq && hasAstra) {
+          await copyLegacyDbIfPopulated(targetDb, LEGACY_ASTRA_DB);
         }
         targetDb.close();
       } catch (err) {
-        console.warn('SynQ: legacy database migration skipped', err);
+        console.warn('Sonex: legacy database migration skipped', err);
       }
     })();
   }
   await migrationPromise;
 }
 
-async function openDb(): Promise<IDBDatabase> {
-  await ensureMigrated();
-  return openNamedDb(DB_NAME);
+/**
+ * Persistent cached IndexedDB connection eliminates repeated open/close overhead
+ * that caused UI stalls during auto-save and recording stops.
+ */
+async function getDb(): Promise<IDBDatabase> {
+  if (!cachedDbPromise) {
+    cachedDbPromise = (async () => {
+      await ensureMigrated();
+      const db = await openNamedDb(DB_NAME);
+      db.onversionchange = () => {
+        db.close();
+        cachedDbPromise = null;
+      };
+      db.onclose = () => {
+        cachedDbPromise = null;
+      };
+      return db;
+    })();
+  }
+  try {
+    return await cachedDbPromise;
+  } catch (err) {
+    cachedDbPromise = null;
+    throw err;
+  }
 }
 
 // -------- Projects CRUD --------
 export async function listProjectsFromDb(): Promise<StudioProject[]> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     const list = await new Promise<StudioProject[]>((resolve, reject) => {
       const tx = db.transaction(STORE_PROJECTS, 'readonly');
       const req = tx.objectStore(STORE_PROJECTS).getAll();
       req.onsuccess = () => resolve((req.result as StudioProject[]) ?? []);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     return list.sort((a, b) => b.updatedAt - a.updatedAt);
   } catch (err) {
-    console.warn('SynQ: failed to list projects', err);
+    console.warn('Sonex: failed to list projects', err);
     return [];
   }
 }
 
 export async function saveProjectToDb(project: StudioProject): Promise<void> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_PROJECTS, 'readwrite');
       tx.objectStore(STORE_PROJECTS).put(project);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (err) {
-    console.warn('SynQ: failed to save project', err);
+    console.warn('Sonex: failed to save project', err);
   }
 }
 
 export async function deleteProjectFromDb(projectId: string): Promise<void> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_PROJECTS, 'readwrite');
       tx.objectStore(STORE_PROJECTS).delete(projectId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (err) {
-    console.warn('SynQ: failed to delete project', err);
+    console.warn('Sonex: failed to delete project', err);
   }
 }
 
 // -------- Folders CRUD --------
 export async function listFoldersFromDb(): Promise<StudioFolder[]> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     const list = await new Promise<StudioFolder[]>((resolve, reject) => {
       const tx = db.transaction(STORE_FOLDERS, 'readonly');
       const req = tx.objectStore(STORE_FOLDERS).getAll();
       req.onsuccess = () => resolve((req.result as StudioFolder[]) ?? []);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     return list.sort((a, b) => b.updatedAt - a.updatedAt);
   } catch (err) {
-    console.warn('SynQ: failed to list folders', err);
+    console.warn('Sonex: failed to list folders', err);
     return [];
   }
 }
 
 export async function saveFolderToDb(folder: StudioFolder): Promise<void> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_FOLDERS, 'readwrite');
       tx.objectStore(STORE_FOLDERS).put(folder);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (err) {
-    console.warn('SynQ: failed to save folder', err);
+    console.warn('Sonex: failed to save folder', err);
   }
 }
 
 export async function deleteFolderFromDb(folderId: string): Promise<void> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_FOLDERS, 'readwrite');
       tx.objectStore(STORE_FOLDERS).delete(folderId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (err) {
-    console.warn('SynQ: failed to delete folder', err);
+    console.warn('Sonex: failed to delete folder', err);
   }
 }
 
 // -------- App Settings CRUD --------
 export async function loadSettingsFromDb(): Promise<AppSettings | null> {
   try {
-    const db = await openDb();
-    const settings = await new Promise<AppSettings | null>((resolve, reject) => {
+    const db = await getDb();
+    return await new Promise<AppSettings | null>((resolve, reject) => {
       const tx = db.transaction(STORE_SETTINGS, 'readonly');
       const req = tx.objectStore(STORE_SETTINGS).get(SETTINGS_KEY);
       req.onsuccess = () => resolve((req.result as AppSettings) ?? null);
       req.onerror = () => reject(req.error);
     });
-    db.close();
-    return settings;
   } catch (err) {
-    console.warn('SynQ: failed to load settings', err);
+    console.warn('Sonex: failed to load settings', err);
     return null;
   }
 }
 
 export async function saveSettingsToDb(settings: AppSettings): Promise<void> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_SETTINGS, 'readwrite');
       tx.objectStore(STORE_SETTINGS).put(settings, SETTINGS_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (err) {
-    console.warn('SynQ: failed to save settings', err);
+    console.warn('Sonex: failed to save settings', err);
   }
 }
 
@@ -266,16 +294,15 @@ export async function saveAudioBufferToDb(id: string, buffer: AudioBuffer): Prom
       length: buffer.length,
       channels,
     };
-    const db = await openDb();
+    const db = await getDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_AUDIO, 'readwrite');
       tx.objectStore(STORE_AUDIO).put(record);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (err) {
-    console.warn('SynQ: failed to save audio buffer', err);
+    console.warn('Sonex: failed to save audio buffer', err);
   }
 }
 
@@ -284,14 +311,13 @@ export async function loadAudioBufferFromDb(
   ctx: BaseAudioContext
 ): Promise<AudioBuffer | null> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     const record = await new Promise<StoredAudioRecord | null>((resolve, reject) => {
       const tx = db.transaction(STORE_AUDIO, 'readonly');
       const req = tx.objectStore(STORE_AUDIO).get(id);
       req.onsuccess = () => resolve((req.result as StoredAudioRecord) ?? null);
       req.onerror = () => reject(req.error);
     });
-    db.close();
     if (!record || record.channels.length === 0) return null;
 
     const buffer = ctx.createBuffer(
@@ -304,23 +330,22 @@ export async function loadAudioBufferFromDb(
     }
     return buffer;
   } catch (err) {
-    console.warn('SynQ: failed to load audio buffer', err);
+    console.warn('Sonex: failed to load audio buffer', err);
     return null;
   }
 }
 
 export async function deleteAudioBufferFromDb(id: string): Promise<void> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_AUDIO, 'readwrite');
       tx.objectStore(STORE_AUDIO).delete(id);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (err) {
-    console.warn('SynQ: failed to delete audio buffer', err);
+    console.warn('Sonex: failed to delete audio buffer', err);
   }
 }
 
@@ -329,17 +354,15 @@ export async function duplicateAudioBufferInDb(
   newId: string
 ): Promise<boolean> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     const record = await new Promise<StoredAudioRecord | null>((resolve, reject) => {
       const tx = db.transaction(STORE_AUDIO, 'readonly');
       const req = tx.objectStore(STORE_AUDIO).get(sourceId);
       req.onsuccess = () => resolve((req.result as StoredAudioRecord) ?? null);
       req.onerror = () => reject(req.error);
     });
-    if (!record) {
-      db.close();
-      return false;
-    }
+    if (!record) return false;
+
     const copy: StoredAudioRecord = {
       ...record,
       id: newId,
@@ -351,17 +374,16 @@ export async function duplicateAudioBufferInDb(
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
     return true;
   } catch (err) {
-    console.warn('SynQ: failed to duplicate audio buffer', err);
+    console.warn('Sonex: failed to duplicate audio buffer', err);
     return false;
   }
 }
 
 export async function pruneOrphanedAudioBuffers(): Promise<{ removed: number; freedBytes: number }> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     const [projects, audios] = await Promise.all([
       new Promise<StudioProject[]>((res, rej) => {
         const r = db.transaction(STORE_PROJECTS, 'readonly').objectStore(STORE_PROJECTS).getAll();
@@ -396,10 +418,9 @@ export async function pruneOrphanedAudioBuffers(): Promise<{ removed: number; fr
         tx.onerror = () => reject(tx.error);
       });
     }
-    db.close();
     return { removed: toDelete.length, freedBytes };
   } catch (err) {
-    console.warn('SynQ: failed to prune orphaned buffers', err);
+    console.warn('Sonex: failed to prune orphaned buffers', err);
     return { removed: 0, freedBytes: 0 };
   }
 }
@@ -411,7 +432,7 @@ export async function getStorageStats(): Promise<{
   estimatedBytes: number;
 }> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     const [projects, folders, audios] = await Promise.all([
       new Promise<StudioProject[]>((res, rej) => {
         const r = db.transaction(STORE_PROJECTS, 'readonly').objectStore(STORE_PROJECTS).getAll();
@@ -429,7 +450,6 @@ export async function getStorageStats(): Promise<{
         r.onerror = () => rej(r.error);
       }),
     ]);
-    db.close();
 
     let estimatedBytes = 0;
     for (const a of audios) {
@@ -449,7 +469,7 @@ export async function getStorageStats(): Promise<{
 
 export async function clearAllStudioData(): Promise<void> {
   try {
-    const db = await openDb();
+    const db = await getDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(
         [STORE_PROJECTS, STORE_FOLDERS, STORE_SETTINGS, STORE_AUDIO],
@@ -462,8 +482,7 @@ export async function clearAllStudioData(): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch (err) {
-    console.warn('SynQ: failed to clear all data', err);
+    console.warn('Sonex: failed to clear all data', err);
   }
 }

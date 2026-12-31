@@ -2,7 +2,7 @@ import { midiToHz } from './pitchMath';
 
 /**
  * Synthesizes a clean, warm 8-bar R&B / Lo-Fi Trap instrumental locally using
- * OfflineAudioContext so users can audition SynQ immediately
+ * OfflineAudioContext so users can audition Sonex immediately
  * without importing an external file.
  * Key: A Minor | Tempo: 96 BPM | 8 bars (~20 seconds loopable)
  */

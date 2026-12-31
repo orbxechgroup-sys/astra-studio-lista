@@ -206,8 +206,11 @@ export const ProjectsLibraryView: React.FC<ProjectsLibraryViewProps> = ({
           <div className="library-brand">
             <div className="brand-disc" />
             <div>
-              <h1>SynQ</h1>
-              <p>Vocal Recording Studio · Lossless Stems & Auto-Tune</p>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                <h1>Sonex</h1>
+                <span className="beta-tag">BETA</span>
+              </div>
+              <p>Zero-Lag Studio · Melodyne, Auto-Tune & Lossless Stems</p>
             </div>
           </div>
 

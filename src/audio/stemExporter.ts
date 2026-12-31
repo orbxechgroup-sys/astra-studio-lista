@@ -6,6 +6,7 @@ import type {
 } from '../types/studio';
 import { dbToGain } from './pitchMath';
 import { processBufferWithAutotuneAsync } from './offlineAutotune';
+import { renderMelodyneBufferAsync } from './melodyneEngine';
 import {
   analyzeAudioBuffer,
   applySafetyLimiterInPlace,
@@ -34,7 +35,7 @@ function sanitizeFileName(name: string): string {
 }
 
 /**
- * Offline studio Noise Gate matching the real-time SynQGateProcessor worklet.
+ * Offline studio Noise Gate matching the real-time SonexGateProcessor worklet.
  */
 function applyNoiseGateInPlace(buffer: AudioBuffer, thresholdDb: number): AudioBuffer {
   if (thresholdDb <= -71.5) return buffer;
@@ -195,7 +196,7 @@ async function scheduleTrackClips(
     }
   }
 
-  // Output fader & pan (post-fader sends match real-time SynQAudioEngine!)
+  // Output fader & pan (post-fader sends match real-time SonexAudioEngine!)
   const fader = ctx.createGain();
   fader.gain.value = dbToGain(track.volumeDb);
   const panner = ctx.createStereoPanner();
@@ -243,14 +244,21 @@ async function scheduleTrackClips(
     const rawBuf = buffers.get(clip.bufferId);
     if (!rawBuf) continue;
 
-    // Cache gate + autotune buffers so Mixdown reuses Tuned Vocal stems (2x faster export!)
+    // Cache melodyne + gate + autotune buffers so Mixdown reuses Tuned Vocal stems (2x faster export!)
     let processedBuf = rawBuf;
+    const hasMelodyne = Boolean(
+      applyAutotune &&
+        track.kind === 'vocal' &&
+        clip.melodyne?.enabled &&
+        clip.melodyne.notes.length > 0
+    );
     const needsGate = applyChannelStrip && track.kind === 'vocal' && (track.channel.gateThresholdDb ?? -72) > -71.5;
     const needsTune = applyAutotune && track.kind === 'vocal' && track.autoTune.enabled;
 
-    if (needsGate || needsTune) {
+    if (hasMelodyne || needsGate || needsTune) {
       const cacheKey = [
         clip.bufferId,
+        hasMelodyne ? `m${clip.id}_${clip.melodyne!.revision}` : 'm0',
         needsGate ? `g${track.channel.gateThresholdDb}` : 'g0',
         needsTune
           ? `t${track.autoTune.retuneSpeedMs}_${track.autoTune.humanize}_${track.autoTune.mix}_${track.autoTune.transposeSemitones ?? 0}_${track.autoTune.enabledNotes.map((b) => (b ? 1 : 0)).join('')}`
@@ -261,6 +269,9 @@ async function scheduleTrackClips(
       if (cached) {
         processedBuf = cached;
       } else {
+        if (hasMelodyne && clip.melodyne) {
+          processedBuf = await renderMelodyneBufferAsync(processedBuf, clip.melodyne);
+        }
         if (needsGate) {
           processedBuf = applyNoiseGateInPlace(processedBuf, track.channel.gateThresholdDb);
         }
@@ -514,7 +525,7 @@ export async function bundleStemsAsZip(
 ): Promise<{ blob: Blob; filename: string }> {
   const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
-  const folderName = `${sanitizeFileName(projectName)}_SynQ_Stems`;
+  const folderName = `${sanitizeFileName(projectName)}_Sonex_Stems`;
   const folder = zip.folder(folderName) ?? zip;
   for (const stem of stems) {
     folder.file(stem.filename, stem.blob);

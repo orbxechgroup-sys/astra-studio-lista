@@ -50,6 +50,47 @@ export interface ChannelStripSettings {
   delayFeedback: number;
 }
 
+export interface MelodynePitchPoint {
+  /** Time relative to clip start in seconds */
+  t: number;
+  /** Detected raw MIDI pitch (continuous float) */
+  midi: number;
+}
+
+export interface MelodyneNote {
+  id: string;
+  /** Time relative to raw buffer start (seconds) */
+  startTime: number;
+  /** Duration in seconds */
+  duration: number;
+  /** Detected average pitch center in MIDI float */
+  originalMidi: number;
+  /** Editable target pitch center in MIDI float (integer for semitone snap, fractional for free cents) */
+  targetMidi: number;
+  /** 0..100 — pitch drift flattening (100 = completely flat pitch center, 0 = natural drift) */
+  pitchDrift: number;
+  /** 0..150 — vibrato/pitch modulation scale (100 = original, 0 = robotic flat, 150 = expressive) */
+  pitchModulation: number;
+  /** -12..+12 dB per-note amplitude adjustment */
+  gainDb: number;
+  /** Average RMS energy for blob visual thickness */
+  rms: number;
+  /** Raw pitch contour points inside this note */
+  contour: MelodynePitchPoint[];
+}
+
+export interface MelodyneClipData {
+  enabled: boolean;
+  /** Global formant tilt compensation (-6..+6 semitones equivalent brightness shift) */
+  formantShift: number;
+  /** 0..100 — global macro snap strength applied when clicking "Correct Pitch" */
+  correctAmount: number;
+  /** Editable note blobs detected from the untouched raw recording */
+  notes: MelodyneNote[];
+  /** Incremented whenever edits change so cached rendered buffer stays in sync */
+  revision: number;
+}
+
 export interface AudioClip {
   id: string;
   trackId: string;
@@ -62,6 +103,7 @@ export interface AudioClip {
   gain: number;
   fadeIn: number;
   fadeOut: number;
+  melodyne?: MelodyneClipData;
   createdAt: number;
 }
 

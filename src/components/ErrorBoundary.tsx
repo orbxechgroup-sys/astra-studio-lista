@@ -17,12 +17,12 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return {
       hasError: true,
-      message: error?.message || 'An unexpected error occurred in SynQ.',
+      message: error?.message || 'An unexpected error occurred in Sonex.',
     };
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('SynQ ErrorBoundary caught:', error, info);
+    console.error('Sonex ErrorBoundary caught:', error, info);
   }
 
   render() {
@@ -39,7 +39,7 @@ export class ErrorBoundary extends React.Component<
         >
           <div className="settings-card" style={{ maxWidth: 440, alignItems: 'center' }}>
             <div className="brand-disc" />
-            <h2 style={{ margin: '6px 0 0' }}>SynQ recovered from an error</h2>
+            <h2 style={{ margin: '6px 0 0' }}>Sonex recovered from an error</h2>
             <p className="settings-card-sub" style={{ margin: 0 }}>
               {this.state.message}
             </p>
@@ -50,7 +50,7 @@ export class ErrorBoundary extends React.Component<
               className="btn-ink"
               onClick={() => window.location.reload()}
             >
-              Reload SynQ
+              Reload Sonex
             </button>
           </div>
         </div>

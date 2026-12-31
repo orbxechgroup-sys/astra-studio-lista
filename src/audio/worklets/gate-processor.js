@@ -1,9 +1,9 @@
 /**
- * SynQ — Real-Time Studio Noise Gate AudioWorklet
+ * Sonex — Real-Time Studio Noise Gate AudioWorklet
  * Smooth RMS/peak follower with hysteresis and soft attack/release so breath
  * and room hiss are silenced cleanly between vocal phrases without chattering.
  */
-class SynQGateProcessor extends AudioWorkletProcessor {
+class SonexGateProcessor extends AudioWorkletProcessor {
   static get parameterDescriptors() {
     return [
       { name: 'thresholdDb', defaultValue: -72, minValue: -72, maxValue: -10, automationRate: 'k-rate' },
@@ -31,23 +31,19 @@ class SynQGateProcessor extends AudioWorkletProcessor {
     }
 
     const thresholdDb = parameters.thresholdDb[0];
-    const bypassed = thresholdDb <= -71.5;
-
     const inL = input[0];
     const inR = input.length > 1 ? input[1] : inL;
     const outL = output[0];
     const outR = output.length > 1 ? output[1] : outL;
-    const frames = inL.length;
 
-    if (bypassed) {
-      for (let i = 0; i < frames; i++) {
-        outL[i] = inL[i];
-        if (outR !== outL) outR[i] = inR[i];
-      }
+    if (thresholdDb <= -71.5) {
+      outL.set(inL);
+      if (outR !== outL) outR.set(inR);
       this.gateGain = 1;
       return true;
     }
 
+    const frames = inL.length;
     const openThresh = Math.pow(10, thresholdDb / 20);
     const closeThresh = openThresh * 0.63; // ~4 dB hysteresis
 
@@ -83,4 +79,4 @@ class SynQGateProcessor extends AudioWorkletProcessor {
   }
 }
 
-registerProcessor('synq-gate-processor', SynQGateProcessor);
+registerProcessor('sonex-gate-processor', SonexGateProcessor);

@@ -54,7 +54,7 @@ export interface LiveRecordingState {
   revision: number;
 }
 
-export class SynQAudioEngine {
+export class SonexAudioEngine {
   private ctx: AudioContext | null = null;
   private workletsLoaded = false;
   private masterGain: GainNode | null = null;
@@ -67,6 +67,8 @@ export class SynQAudioEngine {
 
   private trackGraphs = new Map<string, TrackGraph>();
   private buffers = new Map<string, AudioBuffer>();
+  private melodyneBuffers = new Map<string, { revision: number; buffer: AudioBuffer }>();
+  private impulseCache = new Map<number, AudioBuffer>();
   private activeSources: ActiveSource[] = [];
 
   // Mic & recording
@@ -181,8 +183,8 @@ export class SynQAudioEngine {
       this.samplesPerPeak = Math.max(256, Math.round(this.ctx.sampleRate / 45));
     }
 
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
+    if (this.ctx.state !== 'running') {
+      await this.ctx.resume().catch(() => {});
     }
 
     if (!this.workletsLoaded && this.ctx.audioWorklet) {
@@ -206,11 +208,17 @@ export class SynQAudioEngine {
         URL.revokeObjectURL(gateUrl);
         this.workletsLoaded = true;
       } catch (err) {
-        console.warn('SynQ: AudioWorklet failed to load, continuing with fallback', err);
+        console.warn('Sonex: AudioWorklet failed to load, continuing with fallback', err);
       }
     }
 
     return this.ctx;
+  }
+
+  public unlockAudio(): void {
+    if (this.ctx && this.ctx.state !== 'running') {
+      this.ctx.resume().catch(() => {});
+    }
   }
 
   public getSampleRate(): number {
@@ -231,6 +239,24 @@ export class SynQAudioEngine {
 
   public deleteBuffer(bufferId: string): void {
     this.buffers.delete(bufferId);
+  }
+
+  public setMelodyneBuffer(clipId: string, revision: number, buffer: AudioBuffer): void {
+    this.melodyneBuffers.set(clipId, { revision, buffer });
+  }
+
+  public clearMelodyneBuffer(clipId: string): void {
+    this.melodyneBuffers.delete(clipId);
+  }
+
+  public getEffectiveClipBuffer(clip: AudioClip): AudioBuffer | undefined {
+    if (clip.melodyne?.enabled && clip.melodyne.notes.length > 0) {
+      const cached = this.melodyneBuffers.get(clip.id);
+      if (cached && cached.revision === clip.melodyne.revision) {
+        return cached.buffer;
+      }
+    }
+    return this.buffers.get(clip.bufferId);
   }
 
   public async decodeAudioFile(file: File): Promise<AudioBuffer> {
@@ -294,7 +320,7 @@ export class SynQAudioEngine {
 
     if (this.workletsLoaded && ctx.audioWorklet) {
       try {
-        this.recorderNode = new AudioWorkletNode(ctx, 'synq-recorder-processor', {
+        this.recorderNode = new AudioWorkletNode(ctx, 'sonex-recorder-processor', {
           numberOfInputs: 1,
           numberOfOutputs: 1,
           outputChannelCount: [1],
@@ -308,7 +334,7 @@ export class SynQAudioEngine {
         this.micSource.connect(this.recorderNode);
         this.recorderNode.connect(this.recorderSilentSink);
       } catch (err) {
-        console.warn('SynQ: falling back to ScriptProcessor recorder', err);
+        console.warn('Sonex: falling back to ScriptProcessor recorder', err);
         this.setupScriptFallback(ctx);
       }
     } else {
@@ -487,7 +513,7 @@ export class SynQAudioEngine {
     let gate: AudioWorkletNode | null = null;
     if (this.workletsLoaded && ctx.audioWorklet && track.kind === 'vocal') {
       try {
-        gate = new AudioWorkletNode(ctx, 'synq-gate-processor', {
+        gate = new AudioWorkletNode(ctx, 'sonex-gate-processor', {
           numberOfInputs: 1,
           numberOfOutputs: 1,
           outputChannelCount: [2],
@@ -523,7 +549,7 @@ export class SynQAudioEngine {
     let autotune: AudioWorkletNode | null = null;
     if (this.workletsLoaded && ctx.audioWorklet && track.kind === 'vocal') {
       try {
-        autotune = new AudioWorkletNode(ctx, 'synq-autotune-processor', {
+        autotune = new AudioWorkletNode(ctx, 'sonex-autotune-processor', {
           numberOfInputs: 1,
           numberOfOutputs: 1,
           outputChannelCount: [2],
@@ -547,14 +573,14 @@ export class SynQAudioEngine {
           }
         };
       } catch (err) {
-        console.warn('SynQ: autotune worklet node creation failed', err);
+        console.warn('Sonex: autotune worklet node creation failed', err);
       }
     }
 
-    // Reverb send
+    // Reverb send (cached impulse eliminates main-thread stutter!)
     const reverbSend = ctx.createGain();
     const reverb = ctx.createConvolver();
-    reverb.buffer = this.createImpulse(ctx, track.channel.reverbSize);
+    reverb.buffer = this.getCachedImpulse(ctx, track.channel.reverbSize);
     const reverbReturn = ctx.createGain();
 
     // Delay send
@@ -688,8 +714,8 @@ export class SynQAudioEngine {
       }
     }
 
-    if (Math.abs(ch.reverbSize - g.lastReverbSize) >= 8 && this.ctx) {
-      g.reverb.buffer = this.createImpulse(this.ctx, ch.reverbSize);
+    if (Math.abs(ch.reverbSize - g.lastReverbSize) >= 10 && this.ctx) {
+      g.reverb.buffer = this.getCachedImpulse(this.ctx, ch.reverbSize);
       g.lastReverbSize = ch.reverbSize;
     }
 
@@ -730,7 +756,6 @@ export class SynQAudioEngine {
     }
     const elapsed = this.ctx.currentTime - this.transportAnchorCtxTime;
     const raw = Math.max(0, this.transportAnchorOffset + elapsed);
-
     const proj = this.currentProject;
     if (
       proj &&
@@ -739,11 +764,8 @@ export class SynQAudioEngine {
       proj.loop.end > proj.loop.start + 0.25 &&
       raw >= proj.loop.end
     ) {
-      // Wrap smoothly inside loop
       const loopLen = proj.loop.end - proj.loop.start;
-      const wrapped = proj.loop.start + ((raw - proj.loop.start) % loopLen);
-      this.restartPlaybackAt(wrapped);
-      return wrapped;
+      return proj.loop.start + ((raw - proj.loop.start) % loopLen);
     }
     return raw;
   }
@@ -798,7 +820,7 @@ export class SynQAudioEngine {
       if (!graph) continue;
 
       for (const clip of track.clips) {
-        const buffer = this.buffers.get(clip.bufferId);
+        const buffer = this.getEffectiveClipBuffer(clip);
         if (!buffer) continue;
 
         const clipEnd = clip.startTime + clip.duration;
@@ -1049,6 +1071,24 @@ export class SynQAudioEngine {
         }
       }
 
+      // Single-authority smooth loop wrap (keeps getCurrentTime() pure & glitch-free)
+      if (
+        !this.isRecordingFlag &&
+        this.currentProject.loop.enabled &&
+        this.currentProject.loop.end > this.currentProject.loop.start + 0.25
+      ) {
+        const raw = this.transportAnchorOffset + (this.ctx.currentTime - this.transportAnchorCtxTime);
+        if (raw >= this.currentProject.loop.end) {
+          const loopLen = this.currentProject.loop.end - this.currentProject.loop.start;
+          const wrapped = this.currentProject.loop.start + ((raw - this.currentProject.loop.start) % loopLen);
+          this.restartPlaybackAt(wrapped);
+          const bSec = 60 / this.currentProject.bpm;
+          this.nextBeatIndex = Math.ceil(wrapped / bSec);
+          this.nextBeatTime = this.ctx.currentTime + (this.nextBeatIndex * bSec - wrapped);
+          return;
+        }
+      }
+
       // Auto-stop when non-looping playback reaches past the end of all audio clips
       if (!this.isRecordingFlag && !this.currentProject.loop.enabled) {
         const songEnd = this.getSongEndTime();
@@ -1059,7 +1099,7 @@ export class SynQAudioEngine {
           this.transportEndListener?.();
         }
       }
-    }, 35);
+    }, 25);
   }
 
   private stopMetronomeScheduler(): void {
@@ -1140,6 +1180,17 @@ export class SynQAudioEngine {
     return { peak, rms: Math.sqrt(sumSq / n) };
   }
 
+  private getCachedImpulse(ctx: AudioContext, sizePercent: number): AudioBuffer {
+    const bucket = Math.round(sizePercent / 10) * 10;
+    const existing = this.impulseCache.get(bucket);
+    if (existing && existing.sampleRate === ctx.sampleRate) {
+      return existing;
+    }
+    const buf = this.createImpulse(ctx, bucket);
+    this.impulseCache.set(bucket, buf);
+    return buf;
+  }
+
   private createImpulse(ctx: AudioContext, sizePercent: number): AudioBuffer {
     const duration = 0.6 + (sizePercent / 100) * 2.4;
     const decay = 2.0 + (1 - sizePercent / 100) * 2.2;
@@ -1165,6 +1216,8 @@ export class SynQAudioEngine {
       this.disposeTrackGraph(g);
     }
     this.trackGraphs.clear();
+    this.melodyneBuffers.clear();
+    this.impulseCache.clear();
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
@@ -1172,4 +1225,4 @@ export class SynQAudioEngine {
   }
 }
 
-export const studioAudio = new SynQAudioEngine();
+export const studioAudio = new SonexAudioEngine();
