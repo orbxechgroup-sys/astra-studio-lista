@@ -260,7 +260,7 @@ export function App() {
         // AudioContext might wait for user gesture
       }
     },
-    [projects]
+    [projects, setPlayheadSec]
   );
 
   // Wire telemetry, live recording & transport auto-stop callbacks
@@ -446,7 +446,7 @@ export function App() {
       setRoute('studio');
       showToast(`Created "${proj.name}"`);
     },
-    [settings, showToast]
+    [settings, showToast, setPlayheadSec]
   );
 
   const handleUpdateProjectMeta = useCallback(async (projectId: string, patch: Partial<StudioProject>) => {
